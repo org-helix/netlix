@@ -1,6 +1,29 @@
-//! Built-in example: two LANs behind a router, with an uplink to the Internet.
+//! Built-in examples, listed in File → Examples.
 
-use crate::model::{DeviceKind, IpConfig, Route, Topology};
+use crate::model::{DeviceKind, IpConfig, Route, SubIf, Topology, VlanMode};
+
+pub struct Example {
+    pub name_fr: &'static str,
+    pub name_en: &'static str,
+    pub build: fn() -> Topology,
+    /// Destination put in the ping bar, from the first device.
+    pub ping_dst: &'static str,
+}
+
+pub const ALL: &[Example] = &[
+    Example {
+        name_fr: "Bureau : deux réseaux et Internet",
+        name_en: "Office: two networks and the Internet",
+        build: office,
+        ping_dst: "8.8.8.8",
+    },
+    Example {
+        name_fr: "Deux VLAN et un routeur sur trunk",
+        name_en: "Two VLANs and a router on a trunk",
+        build: vlans,
+        ping_dst: "192.168.20.12",
+    },
+];
 use std::net::Ipv4Addr;
 
 fn ip(s: &str) -> Ipv4Addr {
@@ -54,6 +77,50 @@ pub fn office() -> Topology {
         prefix: 8,
         next_hop: ip("203.0.113.2"),
     });
+    t
+}
+
+/// PC1 and PC3 in VLAN 10, PC2 in VLAN 20, on one switch; the router routes between them
+/// over a trunk with one subinterface per VLAN (router-on-a-stick).
+pub fn vlans() -> Topology {
+    let mut t = Topology::default();
+    let pc1 = t.add_device(DeviceKind::Pc, [80.0, 60.0]);
+    let pc2 = t.add_device(DeviceKind::Pc, [80.0, 220.0]);
+    let pc3 = t.add_device(DeviceKind::Pc, [80.0, 380.0]);
+    let sw = t.add_device(DeviceKind::Switch, [320.0, 220.0]);
+    let r1 = t.add_device(DeviceKind::Router, [560.0, 220.0]);
+    for pc in [pc1, pc2, pc3] {
+        t.connect(pc, sw).expect("free ports");
+    }
+    t.connect(sw, r1).expect("free ports"); // SW Fa0/4 ↔ R1 Gi0/0
+
+    let ports = &mut t.device_mut(sw).expect("exists").interfaces;
+    ports[0].vlan = VlanMode::Access(10);
+    ports[1].vlan = VlanMode::Access(20);
+    ports[2].vlan = VlanMode::Access(10);
+    ports[3].vlan = VlanMode::Trunk {
+        native: 1,
+        allowed: vec![10, 20],
+    };
+    t.device_mut(r1).expect("exists").interfaces[0].subifs = vec![
+        SubIf {
+            vlan: 10,
+            ip: Some(IpConfig::new(ip("192.168.10.1"), 24)),
+        },
+        SubIf {
+            vlan: 20,
+            ip: Some(IpConfig::new(ip("192.168.20.1"), 24)),
+        },
+    ];
+    for (pc, addr, gw) in [
+        (pc1, "192.168.10.11", "192.168.10.1"),
+        (pc2, "192.168.20.12", "192.168.20.1"),
+        (pc3, "192.168.10.13", "192.168.10.1"),
+    ] {
+        let d = t.device_mut(pc).expect("exists");
+        d.interfaces[0].ip = Some(IpConfig::new(ip(addr), 24));
+        d.gateway = Some(ip(gw));
+    }
     t
 }
 

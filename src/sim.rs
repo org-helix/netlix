@@ -13,7 +13,7 @@
 //! ARP caches and MAC tables live in [`NetState`], which survives between pings.
 
 use crate::i18n::tr;
-use crate::model::{Device, DeviceId, Endpoint, IpConfig, Topology};
+use crate::model::{Device, DeviceId, Endpoint, IpConfig, Topology, VlanMode};
 use crate::tf;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -153,6 +153,8 @@ pub enum Payload {
 pub struct Frame {
     pub src: Mac,
     pub dst: Mac,
+    /// 802.1Q tag on the wire, if any (set when the frame leaves a port).
+    pub vlan: Option<u16>,
     pub payload: Payload,
 }
 
@@ -240,6 +242,9 @@ impl Frame {
             "Ethernet",
             format!("dst {}  src {}  type {ethertype}", self.dst, self.src),
         )];
+        if let Some(v) = self.vlan {
+            out.push(("802.1Q", format!("VLAN {v}")));
+        }
         match self.payload {
             Payload::Arp {
                 op,
@@ -343,7 +348,8 @@ pub struct Lease {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetState {
     pub arp: BTreeMap<DeviceId, BTreeMap<Ipv4Addr, ArpEntry>>,
-    pub mac_tables: BTreeMap<DeviceId, BTreeMap<Mac, usize>>,
+    /// Per switch: (VLAN, MAC) → port.
+    pub mac_tables: BTreeMap<DeviceId, BTreeMap<(u16, Mac), usize>>,
     /// Addresses hosts in DHCP mode obtained.
     pub leases: BTreeMap<DeviceId, Lease>,
     /// Addresses each DHCP server (device, interface) handed out, by client MAC.
@@ -358,7 +364,7 @@ impl NetState {
         if dev.dhcp_client && iface == 0 {
             self.leases.get(&dev.id).map(|l| l.ip)
         } else {
-            dev.interfaces.get(iface).and_then(|i| i.ip)
+            dev.logical().get(iface).and_then(|l| l.ip)
         }
     }
 
@@ -372,7 +378,7 @@ impl NetState {
     }
 
     pub fn owns(&self, dev: &Device, ip: Ipv4Addr) -> bool {
-        (0..dev.interfaces.len()).any(|i| self.iface_ip(dev, i).is_some_and(|c| c.addr == ip))
+        (0..dev.logical().len()).any(|i| self.iface_ip(dev, i).is_some_and(|c| c.addr == ip))
     }
 
     /// Forget a host's lease (and the server's binding for it), so it asks again.
@@ -413,13 +419,13 @@ impl NetState {
         let mut pairs = HashSet::new();
         let mut macs = HashSet::new();
         for dev in &topo.devices {
-            for (iface, i) in dev.interfaces.iter().enumerate() {
+            for l in dev.logical() {
                 let mac = Mac::of(Endpoint {
                     device: dev.id,
-                    iface,
+                    iface: l.phys,
                 });
                 macs.insert(mac);
-                if let Some(c) = i.ip {
+                if let Some(c) = l.ip {
                     pairs.insert((c.addr, mac));
                 }
             }
@@ -444,12 +450,19 @@ impl NetState {
             !table.is_empty()
         });
         let linked = |device, iface| topo.is_linked(Endpoint { device, iface });
+        // ARP entries remember the logical interface (a subinterface may carry them).
+        let phys = |d: DeviceId, l: usize| {
+            topo.device(d)
+                .and_then(|x| x.logical().get(l).map(|l| l.phys))
+        };
         self.arp.retain(|&d, table| {
-            table.retain(|ip, e| pairs.contains(&(*ip, e.mac)) && linked(d, e.iface));
+            table.retain(|ip, e| {
+                pairs.contains(&(*ip, e.mac)) && phys(d, e.iface).is_some_and(|p| linked(d, p))
+            });
             !table.is_empty() && topo.device(d).is_some_and(|x| !x.kind.is_switch())
         });
         self.mac_tables.retain(|&d, table| {
-            table.retain(|mac, port| macs.contains(mac) && linked(d, *port));
+            table.retain(|(_, mac), port| macs.contains(mac) && linked(d, *port));
             !table.is_empty() && topo.device(d).is_some_and(|x| x.kind.is_switch())
         });
     }
@@ -948,7 +961,32 @@ impl Engine<'_> {
     }
 
     fn port(&self, ep: Endpoint) -> String {
-        self.topo.iface_name(ep).to_owned()
+        match self.topo.device(ep.device) {
+            Some(d) if !d.kind.is_switch() => d.logical_name(ep.iface),
+            _ => self.topo.iface_name(ep).to_owned(),
+        }
+    }
+
+    /// The physical port of a logical interface, and the VLAN tag its frames carry.
+    fn wire(&self, ep: Endpoint) -> (Endpoint, Option<u16>) {
+        match self.topo.device(ep.device) {
+            Some(d) if !d.kind.is_switch() => match d.logical().get(ep.iface) {
+                Some(l) => (
+                    Endpoint {
+                        device: ep.device,
+                        iface: l.phys,
+                    },
+                    l.vlan,
+                ),
+                None => (ep, None),
+            },
+            _ => (ep, None),
+        }
+    }
+
+    /// The MAC address of a (logical) interface: subinterfaces share their port's.
+    fn mac_of(&self, ep: Endpoint) -> Mac {
+        Mac::of(self.wire(ep).0)
     }
 
     fn note(&mut self, device: Option<DeviceId>, kind: NoteKind, text: String) {
@@ -965,6 +1003,18 @@ impl Engine<'_> {
     }
 
     fn emit(&mut self, from: Endpoint, frame: Frame, why: String) {
+        // Hosts and routers send on a logical interface: tag the frame for a subinterface.
+        // Switches pick the tag of each port themselves.
+        let switch = self
+            .topo
+            .device(from.device)
+            .is_some_and(|d| d.kind.is_switch());
+        let (from, frame) = if switch {
+            (from, frame)
+        } else {
+            let (wire, tag) = self.wire(from);
+            (wire, Frame { vlan: tag, ..frame })
+        };
         match self.topo.link_at(from).and_then(|(_, l)| l.other(from)) {
             Some(to) => self.tx.push(Transmission {
                 step: self.out_step,
@@ -1071,7 +1121,7 @@ impl Engine<'_> {
             device: src,
             iface: 0,
         };
-        let mac = Mac::of(ep);
+        let mac = self.mac_of(ep);
         let xid = 0x4e00_0000 | ((src << 16) & 0x00ff_0000) | u32::from(self.seq);
         self.dhcp = Some(DhcpWait {
             xid,
@@ -1093,6 +1143,7 @@ impl Engine<'_> {
              255.255.255.255) to find a DHCP server on its network."
         );
         let frame = Frame {
+            vlan: None,
             src: mac,
             dst: Mac::BROADCAST,
             payload: Payload::Dhcp(Dhcp {
@@ -1145,13 +1196,14 @@ impl Engine<'_> {
             return;
         };
         let me = dev.name.clone();
-        let my_mac = Mac::of(t.to);
+        let my_mac = self.mac_of(t.to);
         let (op, client) = (msg.op.name(), msg.client);
         if msg.op.is_from_client() {
             // Server side.
-            let served = dev.interfaces[t.to.iface]
-                .dhcp
-                .zip(dev.interfaces[t.to.iface].ip);
+            let served = dev
+                .interfaces
+                .get(t.to.iface)
+                .and_then(|i| i.dhcp.zip(i.ip));
             let Some((pool, my_ip)) = served else {
                 return self.note(
                     Some(dev.id),
@@ -1208,6 +1260,7 @@ impl Engine<'_> {
                 )
             };
             let frame = Frame {
+                vlan: None,
                 src: my_mac,
                 dst: client,
                 payload: Payload::Dhcp(Dhcp {
@@ -1260,6 +1313,7 @@ impl Engine<'_> {
                     ip.addr
                 );
                 let frame = Frame {
+                    vlan: None,
                     src: my_mac,
                     dst: Mac::BROADCAST,
                     payload: Payload::Dhcp(Dhcp {
@@ -1336,7 +1390,8 @@ impl Engine<'_> {
                  {nh} is at {mac}, so it addresses the frame to that MAC."
             );
             let frame = Frame {
-                src: Mac::of(ep),
+                vlan: None,
+                src: self.mac_of(ep),
                 dst: entry.mac,
                 payload: Payload::Ip(pkt),
             };
@@ -1365,11 +1420,12 @@ impl Engine<'_> {
              ARP request out {port} to learn {nh}'s MAC address; the {label} waits meanwhile."
         );
         let frame = Frame {
-            src: Mac::of(ep),
+            vlan: None,
+            src: self.mac_of(ep),
             dst: Mac::BROADCAST,
             payload: Payload::Arp {
                 op: ArpOp::Request,
-                sender_mac: Mac::of(ep),
+                sender_mac: self.mac_of(ep),
                 sender_ip: my_ip,
                 target_mac: Mac::ZERO,
                 target_ip: nh,
@@ -1387,23 +1443,68 @@ impl Engine<'_> {
         let (src, dst) = (frame.src, frame.dst);
 
         if dev.kind.is_switch() {
+            let ingress = dev.interfaces[t.to.iface].vlan.clone();
+            // VLANs are mentioned only once the switch uses them.
+            let vlans_on = dev.interfaces.iter().any(|i| !i.vlan.is_default());
+            let vlan = match (&ingress, frame.vlan) {
+                (VlanMode::Access(v), None) => *v,
+                (VlanMode::Access(_), Some(tag)) => {
+                    return self.note(
+                        Some(dev.id),
+                        NoteKind::Failure,
+                        tf!(
+                            "{me} jette une trame étiquetée VLAN {tag} reçue sur {port} : c'est un \
+                             port d'accès, qui n'attend que des trames sans étiquette.",
+                            "{me} drops a frame tagged VLAN {tag} arriving on {port}: it is an \
+                             access port, which expects untagged frames only."
+                        ),
+                    );
+                }
+                (VlanMode::Trunk { native, .. }, tag) => {
+                    let v = tag.unwrap_or(*native);
+                    if !ingress.carries(v) {
+                        return self.note(
+                            Some(dev.id),
+                            NoteKind::Failure,
+                            tf!(
+                                "{me} jette la trame du VLAN {v} : le trunk {port} ne l'autorise pas.",
+                                "{me} drops the VLAN {v} frame: trunk {port} does not allow it."
+                            ),
+                        );
+                    }
+                    v
+                }
+            };
+            let in_vlan = if vlans_on {
+                tf!(" (VLAN {vlan})", " (VLAN {vlan})")
+            } else {
+                String::new()
+            };
             let table = self.state.mac_tables.entry(dev.id).or_default();
-            let learned = table.insert(frame.src, t.to.iface) != Some(t.to.iface);
+            let learned = table.insert((vlan, frame.src), t.to.iface) != Some(t.to.iface);
             let known = if frame.dst.is_broadcast() {
                 None
             } else {
-                table.get(&frame.dst).copied()
+                table.get(&(vlan, frame.dst)).copied()
             };
             if learned {
                 self.note(
                     Some(dev.id),
                     NoteKind::Info,
                     tf!(
-                        "{me} apprend que {src} est joignable par {port}.",
-                        "{me} learns that {src} is reachable through {port}."
+                        "{me} apprend que {src} est joignable par {port}{in_vlan}.",
+                        "{me} learns that {src} is reachable through {port}{in_vlan}."
                     ),
                 );
             }
+            // The frame as it leaves port `p`: only if the port carries the VLAN, tagged or not.
+            let leaving = |p: usize| {
+                let mode = &dev.interfaces[p].vlan;
+                mode.carries(vlan).then(|| Frame {
+                    vlan: mode.tag(vlan),
+                    ..frame
+                })
+            };
             match known {
                 Some(p) if p == t.to.iface => self.note(
                     Some(dev.id),
@@ -1419,12 +1520,19 @@ impl Engine<'_> {
                         iface: p,
                     };
                     let out_port = self.port(out);
-                    let why = tf!(
-                        "{me} sait que {dst} est sur {out_port} : il ne transmet la trame que \
-                         par ce port.",
-                        "{me} knows {dst} is on {out_port}: it forwards the frame out that port only."
-                    );
-                    self.emit(out, frame, why);
+                    if let Some(f) = leaving(p) {
+                        let tagged = match f.vlan {
+                            Some(v) => tf!(", étiquetée VLAN {v}", ", tagged VLAN {v}"),
+                            None => String::new(),
+                        };
+                        let why = tf!(
+                            "{me} sait que {dst} est sur {out_port}{in_vlan} : il ne transmet la \
+                             trame que par ce port{tagged}.",
+                            "{me} knows {dst} is on {out_port}{in_vlan}: it forwards the frame out \
+                             that port only{tagged}."
+                        );
+                        self.emit(out, f, why);
+                    }
                 }
                 None => {
                     let reason = if dst.is_broadcast() {
@@ -1435,20 +1543,35 @@ impl Engine<'_> {
                             "{dst} is not in its MAC table yet"
                         )
                     };
-                    let ports: Vec<Endpoint> = (0..dev.interfaces.len())
+                    let ports: Vec<(Endpoint, Frame)> = (0..dev.interfaces.len())
                         .filter(|&p| p != t.to.iface)
-                        .map(|iface| Endpoint {
-                            device: dev.id,
-                            iface,
+                        .filter_map(|iface| {
+                            leaving(iface).map(|f| {
+                                (
+                                    Endpoint {
+                                        device: dev.id,
+                                        iface,
+                                    },
+                                    f,
+                                )
+                            })
                         })
-                        .filter(|ep| self.topo.is_linked(*ep))
+                        .filter(|(ep, _)| self.topo.is_linked(*ep))
                         .collect();
-                    for out in ports {
+                    let scope = if vlans_on {
+                        tf!(
+                            "tous les ports du VLAN {vlan} sauf {port}",
+                            "every port of VLAN {vlan} except {port}"
+                        )
+                    } else {
+                        tf!("tous les ports sauf {port}", "every port except {port}")
+                    };
+                    for (out, f) in ports {
                         let why = tf!(
-                            "{me} inonde la trame sur tous les ports sauf {port}, car {reason}.",
-                            "{me} floods the frame out every port except {port}, because {reason}."
+                            "{me} inonde la trame sur {scope}, car {reason}.",
+                            "{me} floods the frame out {scope}, because {reason}."
                         );
-                        self.emit(out, frame, why);
+                        self.emit(out, f, why);
                     }
                 }
             }
@@ -1466,6 +1589,35 @@ impl Engine<'_> {
                 ),
             );
         }
+        let logical = match frame.vlan {
+            None => t.to.iface,
+            Some(v) => match dev
+                .logical()
+                .iter()
+                .position(|l| l.phys == t.to.iface && l.vlan == Some(v))
+            {
+                Some(l) => l,
+                None => {
+                    return self.note(
+                        Some(dev.id),
+                        NoteKind::Info,
+                        tf!(
+                            "{me} ignore une trame étiquetée VLAN {v} : il n'a pas de \
+                             sous-interface pour ce VLAN sur {port}.",
+                            "{me} ignores a frame tagged VLAN {v}: it has no subinterface for \
+                             that VLAN on {port}."
+                        ),
+                    );
+                }
+            },
+        };
+        let t = &Transmission {
+            to: Endpoint {
+                device: dev.id,
+                iface: logical,
+            },
+            ..t.clone()
+        };
         let my_ip = self.state.iface_ip(dev, t.to.iface).map(|c| c.addr);
         match frame.payload {
             Payload::Dhcp(msg) => self.receive_dhcp(t, msg),
@@ -1498,6 +1650,7 @@ impl Engine<'_> {
                     ),
                 );
                 let reply = Frame {
+                    vlan: None,
                     src: my_mac,
                     dst: sender_mac,
                     payload: Payload::Arp {
@@ -1545,7 +1698,8 @@ impl Engine<'_> {
                         "{me} now knows {sender_ip}'s MAC, so it sends the waiting {label} for {to}."
                     );
                     let frame = Frame {
-                        src: Mac::of(ep),
+                        vlan: None,
+                        src: self.mac_of(ep),
                         dst: sender_mac,
                         payload: Payload::Ip(pkt),
                     };
@@ -1757,16 +1911,17 @@ fn next_hop(
                 best = Some(cand);
             }
         };
-        for (i, iface) in dev.interfaces.iter().enumerate() {
-            if let Some(cfg) = iface.ip.filter(|c| up(i) && c.contains(dst)) {
+        let logical = dev.logical();
+        for (i, l) in logical.iter().enumerate() {
+            if let Some(cfg) = l.ip.filter(|c| up(l.phys) && c.contains(dst)) {
                 consider((cfg.prefix, true, i, dst));
             }
         }
         for route in dev.routes.iter().filter(|r| r.matches(dst)) {
-            let exit =
-                dev.interfaces.iter().enumerate().find(|(i, iface)| {
-                    up(*i) && iface.ip.is_some_and(|c| c.contains(route.next_hop))
-                });
+            let exit = logical
+                .iter()
+                .enumerate()
+                .find(|(_, l)| up(l.phys) && l.ip.is_some_and(|c| c.contains(route.next_hop)));
             if let Some((i, _)) = exit {
                 consider((route.prefix, false, i, route.next_hop));
             }

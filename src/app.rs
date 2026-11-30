@@ -28,7 +28,8 @@ pub enum Selection {
 enum Pending {
     New,
     Open,
-    Example,
+    /// Index into [`examples::ALL`].
+    Example(usize),
     Quit,
 }
 
@@ -578,7 +579,7 @@ impl App {
                     self.open_path(path);
                 }
             }
-            Pending::Example => self.load_example(),
+            Pending::Example(i) => self.load_example(i),
             Pending::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -587,10 +588,11 @@ impl App {
     }
 
     /// Replace the canvas with the office example, ready to ping the Internet.
-    pub fn load_example(&mut self) {
-        self.replace_topology(examples::office(), None);
+    pub fn load_example(&mut self, index: usize) {
+        let example = &examples::ALL[index.min(examples::ALL.len() - 1)];
+        self.replace_topology((example.build)(), None);
         self.ping_src = self.topo.devices.first().map(|d| d.id);
-        self.ping_dst = "8.8.8.8".into();
+        self.ping_dst = example.ping_dst.into();
         self.set_status(
             tr(
                 "Exemple chargé. Cliquez sur « Envoyer le ping » pour l'essayer.",
@@ -784,9 +786,13 @@ impl App {
                 {
                     self.request(Pending::Open, &ctx);
                 }
-                if ui.button(tr("Charger l'exemple", "Load example")).clicked() {
-                    self.request(Pending::Example, &ctx);
-                }
+                ui.menu_button(tr("Exemples", "Examples"), |ui| {
+                    for (i, example) in examples::ALL.iter().enumerate() {
+                        if ui.button(tr(example.name_fr, example.name_en)).clicked() {
+                            self.request(Pending::Example(i), &ctx);
+                        }
+                    }
+                });
                 ui.separator();
                 if ui
                     .add(egui::Button::new(tr("Enregistrer", "Save")).shortcut_text(

@@ -4,8 +4,8 @@ use crate::app::{App, LogEntry, LogKind, Probe, Selection, SendMode, Tool};
 use crate::canvas::{draw_icon, frame_dot};
 use crate::i18n::tr;
 use crate::model::{
-    Device, DeviceId, DeviceKind, DhcpPool, Endpoint, IpConfig, Route, network, parse_mask,
-    prefix_to_mask,
+    DEFAULT_VLAN, Device, DeviceId, DeviceKind, DhcpPool, Endpoint, IpConfig, Route, SubIf,
+    VlanMode, network, parse_mask, prefix_to_mask,
 };
 use crate::sim::{self, Mac};
 use crate::tf;
@@ -142,6 +142,10 @@ pub struct EditBuffers {
     route_error: Option<String>,
     /// Per interface: first address and gateway of its DHCP pool, as typed.
     dhcp: Vec<(String, String)>,
+    /// Per switch port: the VLANs a trunk allows, as typed ("10, 20").
+    allowed: Vec<String>,
+    /// Per router port: address and mask of each subinterface, as typed.
+    subifs: Vec<Vec<(String, String)>>,
 }
 
 impl EditBuffers {
@@ -150,7 +154,12 @@ impl EditBuffers {
     }
 
     fn sync(&mut self, dev: &Device) {
-        if self.device == Some(dev.id) && self.ifaces.len() == dev.interfaces.len() {
+        let same_subifs = self
+            .subifs
+            .iter()
+            .map(Vec::len)
+            .eq(dev.interfaces.iter().map(|i| i.subifs.len()));
+        if self.device == Some(dev.id) && self.ifaces.len() == dev.interfaces.len() && same_subifs {
             return;
         }
         self.reset();
@@ -175,7 +184,51 @@ impl EditBuffers {
                 None => Default::default(),
             })
             .collect();
+        self.allowed = dev
+            .interfaces
+            .iter()
+            .map(|i| match &i.vlan {
+                VlanMode::Trunk { allowed, .. } => list_vlans(allowed),
+                VlanMode::Access(_) => String::new(),
+            })
+            .collect();
+        self.subifs = dev
+            .interfaces
+            .iter()
+            .map(|i| i.subifs.iter().map(|s| ip_texts(s.ip)).collect())
+            .collect();
     }
+}
+
+fn ip_texts(ip: Option<IpConfig>) -> (String, String) {
+    match ip {
+        Some(c) => (c.addr.to_string(), prefix_to_mask(c.prefix).to_string()),
+        None => Default::default(),
+    }
+}
+
+fn list_vlans(vlans: &[u16]) -> String {
+    vlans
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// "10, 20 30" → [10, 20, 30]; None when something is not a VLAN number (1–4094).
+fn parse_vlans(text: &str) -> Option<Vec<u16>> {
+    let mut out = Vec::new();
+    for part in text.split([',', ' ', ';']).filter(|p| !p.trim().is_empty()) {
+        let v: u16 = part.trim().parse().ok()?;
+        if !(1..=4094).contains(&v) {
+            return None;
+        }
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out.sort_unstable();
+    Some(out)
 }
 
 /// "How it works" hints, shown in the Help menu.
@@ -309,7 +362,7 @@ fn device_form(app: &mut App, ui: &mut Ui, id: DeviceId) {
         .get(&id)
         .map(|t| t.iter().map(|(k, v)| (*k, *v)).collect())
         .unwrap_or_default();
-    let mac_rows: Vec<(Mac, usize)> = state
+    let mac_rows: Vec<((u16, Mac), usize)> = state
         .mac_tables
         .get(&id)
         .map(|t| t.iter().map(|(k, v)| (*k, *v)).collect())
@@ -379,6 +432,65 @@ fn device_form(app: &mut App, ui: &mut Ui, id: DeviceId) {
                     .color(pal().muted),
             );
             if dev.kind.is_switch() {
+                let mut trunk = matches!(iface.vlan, VlanMode::Trunk { .. });
+                let before = trunk;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("VLAN").color(pal().muted));
+                    ui.selectable_value(&mut trunk, false, tr("Accès", "Access"));
+                    ui.selectable_value(&mut trunk, true, "Trunk")
+                        .on_hover_text(tr(
+                            "Transporte plusieurs VLAN, étiquetés 802.1Q (sauf le VLAN natif).",
+                            "Carries several VLANs, tagged with 802.1Q (except the native VLAN).",
+                        ));
+                });
+                if trunk != before {
+                    iface.vlan = match iface.vlan {
+                        // The trunk's native VLAN starts at 1, as on a real switch.
+                        VlanMode::Access(_) => VlanMode::Trunk {
+                            native: DEFAULT_VLAN,
+                            allowed: Vec::new(),
+                        },
+                        VlanMode::Trunk { native, .. } => VlanMode::Access(native),
+                    };
+                    buffers.allowed[i].clear();
+                    changed = true;
+                }
+                match &mut iface.vlan {
+                    VlanMode::Access(v) => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr("VLAN du port", "Port VLAN")).color(pal().muted));
+                            changed |= ui.add(egui::DragValue::new(v).range(1..=4094)).changed();
+                        });
+                    }
+                    VlanMode::Trunk { native, allowed } => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr("VLAN natif", "Native VLAN")).color(pal().muted));
+                            changed |= ui.add(egui::DragValue::new(native).range(1..=4094)).changed();
+                        });
+                        let text = &mut buffers.allowed[i];
+                        if field(ui, tr("VLAN autorisés", "Allowed VLANs"), text, tr("tous", "all"))
+                            && let Some(list) = parse_vlans(text)
+                            && list != *allowed
+                        {
+                            *allowed = list;
+                            changed = true;
+                        }
+                        if parse_vlans(text).is_none() {
+                            error(
+                                ui,
+                                tr(
+                                    "Des numéros de VLAN entre 1 et 4094, séparés par des virgules.",
+                                    "VLAN numbers from 1 to 4094, separated by commas.",
+                                ),
+                            );
+                        } else if allowed.is_empty() {
+                            ui.label(theme::muted(tr(
+                                "Vide : le trunk transporte tous les VLAN.",
+                                "Empty: the trunk carries every VLAN.",
+                            )));
+                        }
+                    }
+                }
                 return;
             }
             if dev.kind.is_host() {
@@ -486,6 +598,81 @@ fn device_form(app: &mut App, ui: &mut Ui, id: DeviceId) {
                             "This is the broadcast address; pick a host address.",
                         ),
                     );
+                }
+            }
+
+            // Subinterfaces, one per VLAN arriving tagged on this port (router-on-a-stick).
+            if dev.kind.is_router() {
+                let port = iface.name.clone();
+                let mut remove = None;
+                for (k, sub) in iface.subifs.iter_mut().enumerate() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{port}.{}", sub.vlan))
+                                .monospace()
+                                .color(pal().text),
+                        );
+                        ui.label(RichText::new("VLAN").color(pal().muted));
+                        changed |= ui.add(egui::DragValue::new(&mut sub.vlan).range(1..=4094)).changed();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::ghost_button(
+                                ui,
+                                RichText::new(tr("Retirer", "Remove")).color(pal().error),
+                            )
+                            .clicked()
+                            {
+                                remove = Some(k);
+                            }
+                        });
+                    });
+                    let (ip_text, mask_text) = &mut buffers.subifs[i][k];
+                    let a = field(ui, tr("Adresse IP", "IP address"), ip_text, "192.168.10.1");
+                    let b = field(ui, tr("Masque", "Subnet mask"), mask_text, "255.255.255.0");
+                    if a || b {
+                        if let (Ok(ip), true) = (ip_text.trim().parse::<Ipv4Addr>(), mask_text.trim().is_empty()) {
+                            *mask_text = prefix_to_mask(classful_prefix(ip)).to_string();
+                        }
+                        let new = match (ip_text.trim().parse::<Ipv4Addr>(), parse_mask(mask_text)) {
+                            _ if ip_text.trim().is_empty() => Some(None),
+                            (Ok(ip), Some(prefix)) => Some(Some(IpConfig::new(ip, prefix))),
+                            _ => None,
+                        };
+                        if let Some(new) = new.filter(|n| *n != sub.ip) {
+                            sub.ip = new;
+                            changed = true;
+                        }
+                    }
+                }
+                let vlans: Vec<u16> = iface.subifs.iter().map(|s| s.vlan).collect();
+                if vlans.iter().enumerate().any(|(k, v)| vlans[..k].contains(v)) {
+                    error(
+                        ui,
+                        tr(
+                            "Deux sous-interfaces ne peuvent pas avoir le même VLAN.",
+                            "Two subinterfaces cannot use the same VLAN.",
+                        ),
+                    );
+                }
+                if let Some(k) = remove {
+                    iface.subifs.remove(k);
+                    buffers.subifs[i].remove(k);
+                    changed = true;
+                }
+                if theme::ghost_button(ui, tr("Ajouter une sous-interface", "Add a subinterface"))
+                    .on_hover_text(tr(
+                        "Pour router entre VLAN arrivant étiquetés sur ce port (router-on-a-stick).",
+                        "To route between VLANs arriving tagged on this port (router-on-a-stick).",
+                    ))
+                    .clicked()
+                {
+                    let vlan = (1..=409)
+                        .map(|n| n * 10)
+                        .find(|v| !vlans.contains(v))
+                        .unwrap_or(4094);
+                    iface.subifs.push(SubIf { vlan, ip: None });
+                    buffers.subifs[i].push(Default::default());
+                    changed = true;
                 }
             }
 
@@ -701,7 +888,8 @@ fn device_form(app: &mut App, ui: &mut Ui, id: DeviceId) {
 
     // ARP cache (hosts, routers) or MAC address table (switches).
     ui.add_space(8.0);
-    let iface_name = |i: usize| dev.interfaces.get(i).map_or("?", |x| x.name.as_str());
+    // ARP entries name a logical interface (a subinterface on routers).
+    let iface_name = |i: usize| dev.logical_name(i);
     let (title, empty, rows): (&str, &str, Vec<(String, String)>) = if dev.kind.is_switch() {
         (
             tr("Table d'adresses MAC", "MAC address table"),
@@ -711,7 +899,7 @@ fn device_form(app: &mut App, ui: &mut Ui, id: DeviceId) {
             ),
             mac_rows
                 .iter()
-                .map(|(mac, port)| (mac.to_string(), iface_name(*port).to_owned()))
+                .map(|((vlan, mac), port)| (format!("{mac}  VLAN {vlan}"), iface_name(*port)))
                 .collect(),
         )
     } else {

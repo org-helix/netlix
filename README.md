@@ -34,6 +34,7 @@ For a school or a whole machine, the Windows installer also runs silently or for
 - **Ping, frame by frame**: every Ethernet frame is simulated (ARP requests and replies, switch forwarding and flooding, routed ICMP echo request and reply) and animated on its cable. ARP frames are hollow rings, echo requests red, echo replies in the text colour. The console explains every failure, for example a missing gateway, no route, no ARP reply, a lost reply, an expired TTL or a broadcast storm.
 - **Traceroute**: choose **Traceroute** instead of **Ping** in the console. netlix sends echo requests with a TTL of 1, 2, 3…; each router that drops one answers with an ICMP "time exceeded" (type 11) from the interface that received it, which names it, and the destination answers with an echo reply. The log lists one hop per line (`2  Router2 (10.0.12.2)`), and `*` where nothing answers, with the reason. Both send modes apply, with every frame explained.
 - **DHCP**: tick **DHCP server on this interface** on a router, the Internet cloud or a server, and set the first address, how many, the gateway given and the lease time. Set a PC or a server to **DHCP** instead of **Static**: at its first ping (or with **Get an address**, also in its right-click menu) it broadcasts a DHCPDISCOVER, the server answers with a DHCPOFFER, the host broadcasts a DHCPREQUEST and the server confirms with a DHCPACK. The four frames are simulated and explained like the others (green squares on the cables), the address obtained shows under the device and in its window, and the server lists what it handed out. A host with no server on its network, or a used-up pool, says so. DHCP relay between networks is not simulated.
+- **VLANs**: a switch port is an **access** port in one VLAN (VLAN 1 by default) or a **trunk** carrying several, tagged with 802.1Q except its native VLAN, optionally limited to a list. Switches learn MAC addresses per VLAN and only flood within the frame's VLAN; frames cross a trunk tagged, and the tag shows in the frame's headers. A router port can hold **subinterfaces** (`Gi0/0.10`), one per VLAN with its own address, to route between VLANs over a single trunk (router-on-a-stick). **File → Examples → Two VLANs and a router on a trunk** shows it.
 - **Two send modes**:
   - *Real time* plays the whole exchange at once. With **Explain every frame** on, the log lists each frame with the reason it was sent and its simplified headers (Ethernet, ARP, IPv4, ICMP).
   - *Step by step* stops after every step. Use **Next / Back / Play / First / Last** or the arrow keys to see the frames on the wire, why each was sent, and what each device did on receiving it. Click a frame to highlight it on the canvas. The inspector shows ARP caches and MAC tables as they were at that step.
@@ -63,7 +64,7 @@ cargo run --release                           # empty canvas
 cargo run --release -- examples/office.netlix # two LANs + Internet uplink
 ```
 
-You can also use **File → Load example** for the same topology.
+You can also use **File → Examples** for the same topology, and for a VLAN one.
 
 | Shortcut | Action |
 |---|---|

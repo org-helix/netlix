@@ -7,7 +7,8 @@ use std::path::Path;
 
 pub const EXTENSION: &str = "netlix";
 const FORMAT: &str = "netlix";
-const VERSION: u32 = 1;
+/// 2 added DHCP (interface pools, hosts in DHCP mode). Version 1 files read as they are.
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct FileV1 {

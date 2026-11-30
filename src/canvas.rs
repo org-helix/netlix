@@ -158,7 +158,7 @@ fn draw_links(app: &App, painter: &Painter, xf: &Xform) {
                 pal().muted,
             );
             // Put the port name just outside the device tile and its caption.
-            let (tile, caption) = footprint(painter, dev, xf);
+            let (tile, caption) = footprint(painter, dev, app.view_state(), xf);
             let exit = ray_exit(from, d, tile, caption);
             let extent = d.x.abs() * galley.size().x / 2.0 + d.y.abs() * galley.size().y / 2.0;
             let pos = from + d * (exit + 6.0 + extent);
@@ -176,16 +176,22 @@ fn draw_links(app: &App, painter: &Painter, xf: &Xform) {
 }
 
 /// Lines written under a device: name, then up to two addresses.
-fn caption(painter: &Painter, dev: &Device, zoom: f32) -> Vec<Arc<Galley>> {
+fn caption(painter: &Painter, dev: &Device, net: &sim::NetState, zoom: f32) -> Vec<Arc<Galley>> {
     let name_font = FontId::new((13.0 * zoom).clamp(9.0, 22.0), theme::medium());
     let mut out = vec![painter.layout_no_wrap(dev.name.clone(), name_font, pal().text)];
     if zoom >= 0.55 {
         let ip_font = FontId::new((11.0 * zoom).clamp(9.0, 16.0), FontFamily::Monospace);
-        let ips: Vec<String> = dev
-            .interfaces
-            .iter()
-            .filter_map(|i| i.ip.map(|c| format!("{}/{}", c.addr, c.prefix)))
+        let mut ips: Vec<String> = (0..dev.interfaces.len())
+            .filter_map(|i| {
+                net.iface_ip(dev, i)
+                    .map(|c| format!("{}/{}", c.addr, c.prefix))
+            })
             .collect();
+        if dev.dhcp_client && ips.is_empty() {
+            ips.push(tr("DHCP · sans adresse", "DHCP · no address").into());
+        } else if dev.dhcp_client {
+            ips[0] += " · DHCP";
+        }
         let mut lines: Vec<String> = ips.iter().take(2).cloned().collect();
         if ips.len() > 2 {
             let n = ips.len() - 2;
@@ -199,10 +205,10 @@ fn caption(painter: &Painter, dev: &Device, zoom: f32) -> Vec<Arc<Galley>> {
 }
 
 /// Screen rects of a device's tile and of its caption block.
-fn footprint(painter: &Painter, dev: &Device, xf: &Xform) -> (Rect, Rect) {
+fn footprint(painter: &Painter, dev: &Device, net: &sim::NetState, xf: &Xform) -> (Rect, Rect) {
     let c = xf.to_screen(dev.pos);
     let tile = Rect::from_center_size(c, Vec2::splat(TILE * xf.zoom));
-    let lines = caption(painter, dev, xf.zoom);
+    let lines = caption(painter, dev, net, xf.zoom);
     let w = lines.iter().map(|g| g.size().x).fold(0.0, f32::max);
     let h: f32 = lines.iter().map(|g| g.size().y).sum();
     let top = tile.bottom() + 6.0 * xf.zoom;
@@ -271,10 +277,10 @@ fn draw_device(app: &App, painter: &Painter, xf: &Xform, id: DeviceId, hovered: 
     draw_icon(painter, center, size * 0.62, dev.kind, c.text, fill);
 
     // Caption on a canvas-coloured backing so links passing behind stay legible.
-    let (_, block) = footprint(painter, dev, xf);
+    let (_, block) = footprint(painter, dev, app.view_state(), xf);
     painter.rect_filled(block, CornerRadius::same(4), c.canvas);
     let mut y = block.top() + 2.0;
-    for galley in caption(painter, dev, xf.zoom) {
+    for galley in caption(painter, dev, app.view_state(), xf.zoom) {
         let size = galley.size();
         painter.galley(pos2(center.x - size.x / 2.0, y), galley, c.text);
         y += size.y;
@@ -349,6 +355,14 @@ fn handle_device(app: &mut App, xf: &Xform, id: DeviceId, resp: &egui::Response)
                 .clicked()
         {
             app.ping_src = Some(id);
+            ui.close();
+        }
+        if app.topo.device(id).is_some_and(|d| d.dhcp_client)
+            && ui
+                .button(tr("Obtenir une adresse (DHCP)", "Get an address (DHCP)"))
+                .clicked()
+        {
+            app.request_address(id);
             ui.close();
         }
         if ui
@@ -554,13 +568,18 @@ fn draw_frames(app: &App, painter: &Painter, xf: &Xform) {
 }
 
 /// The marker of a frame: hollow ring for ARP, filled Red for an echo request,
-/// filled text colour for an echo reply.
+/// filled text colour for an echo reply, a green square for DHCP.
 pub fn frame_dot(painter: &Painter, p: Pos2, kind: FrameKind, r: f32) {
     let c = pal();
     match kind {
         FrameKind::Arp => {
             painter.circle_filled(p, r, c.canvas);
             painter.circle_stroke(p, r - 1.25, Stroke::new(2.5, c.text));
+        }
+        FrameKind::Dhcp => {
+            let rect = egui::Rect::from_center_size(p, egui::vec2(r * 1.7, r * 1.7));
+            painter.rect_filled(rect, 2.0, c.success);
+            painter.rect_filled(rect.shrink(r * 0.55), 1.0, c.canvas);
         }
         FrameKind::Request | FrameKind::Reply => {
             let fill = if kind == FrameKind::Request {

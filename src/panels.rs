@@ -4,7 +4,8 @@ use crate::app::{App, LogEntry, LogKind, Probe, Selection, SendMode, Tool};
 use crate::canvas::{draw_icon, frame_dot};
 use crate::i18n::tr;
 use crate::model::{
-    Device, DeviceId, DeviceKind, Endpoint, IpConfig, Route, network, parse_mask, prefix_to_mask,
+    Device, DeviceId, DeviceKind, DhcpPool, Endpoint, IpConfig, Route, network, parse_mask,
+    prefix_to_mask,
 };
 use crate::sim::{self, Mac};
 use crate::tf;
@@ -139,6 +140,8 @@ pub struct EditBuffers {
     gateway: String,
     route: [String; 3],
     route_error: Option<String>,
+    /// Per interface: first address and gateway of its DHCP pool, as typed.
+    dhcp: Vec<(String, String)>,
 }
 
 impl EditBuffers {
@@ -161,6 +164,17 @@ impl EditBuffers {
             })
             .collect();
         self.gateway = dev.gateway.map(|g| g.to_string()).unwrap_or_default();
+        self.dhcp = dev
+            .interfaces
+            .iter()
+            .map(|i| match i.dhcp {
+                Some(p) => (
+                    p.start.to_string(),
+                    p.gateway.map(|g| g.to_string()).unwrap_or_default(),
+                ),
+                None => Default::default(),
+            })
+            .collect();
     }
 }
 
@@ -300,6 +314,18 @@ fn device_form(app: &mut App, ui: &mut Ui, id: DeviceId) {
         .get(&id)
         .map(|t| t.iter().map(|(k, v)| (*k, *v)).collect())
         .unwrap_or_default();
+    let lease = state.leases.get(&id).copied();
+    let bindings: Vec<Vec<(Mac, Ipv4Addr)>> =
+        (0..app.topo.device(id).map_or(0, |d| d.interfaces.len()))
+            .map(|i| {
+                state
+                    .bindings
+                    .get(&(id, i))
+                    .map(|t| t.iter().map(|(m, ip)| (*m, *ip)).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+    let mut renew = false;
     let mut clear_table = false;
     app.edit
         .sync(app.topo.device(id).expect("checked by caller"));
@@ -354,6 +380,58 @@ fn device_form(app: &mut App, ui: &mut Ui, id: DeviceId) {
             );
             if dev.kind.is_switch() {
                 return;
+            }
+            if dev.kind.is_host() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("Adressage", "Addressing")).color(pal().muted));
+                    changed |= ui
+                        .selectable_value(&mut dev.dhcp_client, false, tr("IP fixe", "Static"))
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut dev.dhcp_client, true, "DHCP")
+                        .changed();
+                });
+                if dev.dhcp_client {
+                    match lease {
+                        Some(l) => {
+                            let gw = l
+                                .gateway
+                                .map(|g| g.to_string())
+                                .unwrap_or_else(|| tr("aucune", "none").into());
+                            ui.label(
+                                RichText::new(tf!(
+                                    "Adresse obtenue : {}/{} · passerelle {gw}",
+                                    "Address obtained: {}/{} · gateway {gw}",
+                                    l.ip.addr,
+                                    l.ip.prefix
+                                ))
+                                .monospace()
+                                .color(pal().text),
+                            );
+                            ui.label(theme::muted(tf!(
+                                "Bail de {} min accordé par {}.",
+                                "Lease of {} min from {}.",
+                                l.minutes,
+                                l.server
+                            )));
+                        }
+                        None => {
+                            ui.label(theme::muted(tr(
+                                "Pas encore d'adresse : elle sera demandée au premier ping, ou maintenant.",
+                                "No address yet: it is requested at the first ping, or now.",
+                            )));
+                        }
+                    }
+                    if theme::ghost_button(
+                        ui,
+                        tr("Obtenir une adresse", "Get an address"),
+                    )
+                    .clicked()
+                    {
+                        renew = true;
+                    }
+                    return;
+                }
             }
             let (ip_text, mask_text) = &mut buffers.ifaces[i];
             let ip_edit = field(ui, tr("Adresse IP", "IP address"), ip_text, "192.168.1.10");
@@ -410,11 +488,114 @@ fn device_form(app: &mut App, ui: &mut Ui, id: DeviceId) {
                     );
                 }
             }
+
+            // DHCP server on this interface (routers, Internet, servers).
+            let Some(ip) = iface.ip else {
+                if iface.dhcp.take().is_some() {
+                    changed = true;
+                }
+                return;
+            };
+            let mut on = iface.dhcp.is_some();
+            if ui
+                .checkbox(&mut on, tr("Serveur DHCP sur cette interface", "DHCP server on this interface"))
+                .changed()
+            {
+                iface.dhcp = on.then(|| DhcpPool::suggested(ip, dev.kind.is_router()));
+                let (start, gw) = &mut buffers.dhcp[i];
+                *start = iface.dhcp.map(|p| p.start.to_string()).unwrap_or_default();
+                *gw = iface
+                    .dhcp
+                    .and_then(|p| p.gateway)
+                    .map(|g| g.to_string())
+                    .unwrap_or_default();
+                changed = true;
+            }
+            let Some(pool) = &mut iface.dhcp else {
+                return;
+            };
+            let (start_text, gw_text) = &mut buffers.dhcp[i];
+            if field(ui, tr("Première adresse", "First address"), start_text, "192.168.1.100")
+                && let Ok(start) = start_text.trim().parse()
+                && start != pool.start
+            {
+                pool.start = start;
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr("Nombre d'adresses", "Addresses")).color(pal().muted));
+                changed |= ui
+                    .add(egui::DragValue::new(&mut pool.count).range(1..=4096))
+                    .changed();
+                ui.label(RichText::new(tr("Bail (min)", "Lease (min)")).color(pal().muted));
+                changed |= ui
+                    .add(egui::DragValue::new(&mut pool.lease_minutes).range(1..=525_600))
+                    .changed();
+            });
+            if field(ui, tr("Passerelle donnée", "Gateway given"), gw_text, "192.168.1.1") {
+                let text = gw_text.trim();
+                let new = if text.is_empty() {
+                    Some(None)
+                } else {
+                    text.parse().ok().map(Some)
+                };
+                if let Some(new) = new.filter(|n| *n != pool.gateway) {
+                    pool.gateway = new;
+                    changed = true;
+                }
+            }
+            let (first, last) = (pool.start, pool.last());
+            ui.label(theme::muted(tf!(
+                "Distribue {first} à {last}, masque {}.",
+                "Hands out {first} to {last}, mask {}.",
+                prefix_to_mask(ip.prefix)
+            )));
+            if !ip.contains(first) || !ip.contains(last) {
+                error(
+                    ui,
+                    tr(
+                        "La plage doit être dans le sous-réseau de l'interface.",
+                        "The pool must be inside the interface's subnet.",
+                    ),
+                );
+            } else if pool.contains(ip.addr) {
+                error(
+                    ui,
+                    tr(
+                        "La plage contient l'adresse de l'interface elle-même.",
+                        "The pool contains the interface's own address.",
+                    ),
+                );
+            }
+            if let Some(gw) = pool.gateway.filter(|g| !ip.contains(*g)) {
+                error(
+                    ui,
+                    &tf!(
+                        "La passerelle {gw} est hors du sous-réseau.",
+                        "The gateway {gw} is outside the subnet."
+                    ),
+                );
+            }
+            if !bindings[i].is_empty() {
+                let n = bindings[i].len();
+                ui.label(theme::muted(tf!(
+                    "{n} adresse(s) attribuée(s) :",
+                    "{n} address(es) handed out:"
+                )));
+                for (mac, addr) in &bindings[i] {
+                    ui.label(
+                        RichText::new(format!("{addr}  {mac}"))
+                            .monospace()
+                            .size(12.0)
+                            .color(pal().muted),
+                    );
+                }
+            }
         });
         ui.add_space(4.0);
     }
 
-    if dev.kind.is_host() {
+    if dev.kind.is_host() && !dev.dhcp_client {
         ui.add_space(8.0);
         ui.label(theme::eyebrow(tr(
             "Passerelle par défaut",
@@ -616,6 +797,9 @@ fn device_form(app: &mut App, ui: &mut Ui, id: DeviceId) {
     if ping_here {
         app.ping_src = Some(id);
     }
+    if renew {
+        app.request_address(id);
+    }
     if clear_table {
         if is_switch {
             app.clear_mac_tables(Some(id));
@@ -739,7 +923,10 @@ pub fn console(app: &mut App, ui: &mut Ui) {
             .width(150.0)
             .show_ui(ui, |ui| {
                 for d in &app.topo.devices {
-                    for iface in d.interfaces.iter().filter_map(|i| i.ip) {
+                    let addrs: Vec<_> = (0..d.interfaces.len())
+                        .filter_map(|i| app.net.iface_ip(d, i))
+                        .collect();
+                    for iface in addrs {
                         let label = format!("{} · {}", d.name, iface.addr);
                         if ui.selectable_label(false, label).clicked() {
                             app.ping_dst = iface.addr.to_string();
@@ -748,7 +935,7 @@ pub fn console(app: &mut App, ui: &mut Ui) {
                 }
             });
         let label = match app.probe {
-            Probe::Ping => tr("Envoyer le ping", "Send ping"),
+            Probe::Ping | Probe::Dhcp => tr("Envoyer le ping", "Send ping"),
             Probe::Traceroute => tr("Lancer le traceroute", "Run traceroute"),
         };
         send |= theme::primary_button(ui, label).clicked();
@@ -823,6 +1010,7 @@ fn legend(ui: &mut Ui) {
             tr("requête d'écho", "echo request"),
         ),
         (sim::FrameKind::Arp, "ARP"),
+        (sim::FrameKind::Dhcp, "DHCP"),
     ] {
         ui.label(theme::muted(label));
         let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());

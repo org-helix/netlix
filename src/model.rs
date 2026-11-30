@@ -103,11 +103,71 @@ pub struct Interface {
     pub name: String,
     #[serde(default)]
     pub ip: Option<IpConfig>,
+    /// A DHCP server on this interface (routers, Internet and servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp: Option<DhcpPool>,
 }
 
 impl Interface {
     pub fn new(name: String) -> Self {
-        Self { name, ip: None }
+        Self {
+            name,
+            ip: None,
+            dhcp: None,
+        }
+    }
+}
+
+fn default_lease() -> u32 {
+    1440
+}
+
+/// What a DHCP server hands out: `count` addresses from `start`, with the mask of the
+/// interface it serves, a default gateway and a lease time (shown, not counted down).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct DhcpPool {
+    pub start: Ipv4Addr,
+    pub count: u16,
+    #[serde(default)]
+    pub gateway: Option<Ipv4Addr>,
+    #[serde(default = "default_lease")]
+    pub lease_minutes: u32,
+}
+
+impl DhcpPool {
+    /// A sensible pool for an interface: 100 addresses from .100 of its network, with the
+    /// interface itself as gateway when it is a router.
+    pub fn suggested(iface: IpConfig, router: bool) -> Self {
+        let net = u32::from(iface.network());
+        let size = if iface.prefix >= 32 {
+            1
+        } else {
+            1u64 << (32 - iface.prefix)
+        };
+        let first = if size > 200 { net + 100 } else { net + 1 };
+        let last = (net as u64 + size).saturating_sub(2) as u32;
+        Self {
+            start: Ipv4Addr::from(first),
+            count: last.saturating_sub(first).saturating_add(1).min(100) as u16,
+            gateway: router.then_some(iface.addr),
+            lease_minutes: default_lease(),
+        }
+    }
+
+    pub fn addresses(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        let start = u32::from(self.start);
+        (0..u32::from(self.count)).filter_map(move |i| start.checked_add(i).map(Ipv4Addr::from))
+    }
+
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        let (s, x) = (u32::from(self.start), u32::from(ip));
+        x >= s && x - s < u32::from(self.count)
+    }
+
+    pub fn last(&self) -> Ipv4Addr {
+        Ipv4Addr::from(
+            u32::from(self.start).saturating_add(u32::from(self.count).saturating_sub(1)),
+        )
     }
 }
 
@@ -138,14 +198,10 @@ pub struct Device {
     /// Static routes (routers and Internet only).
     #[serde(default)]
     pub routes: Vec<Route>,
-}
-
-impl Device {
-    pub fn owns_ip(&self, ip: Ipv4Addr) -> bool {
-        self.interfaces
-            .iter()
-            .any(|i| i.ip.is_some_and(|c| c.addr == ip))
-    }
+    /// Hosts only: get the address, mask and gateway from a DHCP server instead of
+    /// `interfaces[0].ip` and `gateway`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dhcp_client: bool,
 }
 
 /// One side of a link: a device and the index of one of its interfaces.
@@ -239,6 +295,7 @@ impl Topology {
             interfaces: kind.default_interfaces(),
             gateway: None,
             routes: Vec::new(),
+            dhcp_client: false,
         });
         id
     }

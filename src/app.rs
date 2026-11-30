@@ -72,6 +72,9 @@ pub enum SendMode {
 pub enum Probe {
     Ping,
     Traceroute,
+    /// A host in DHCP mode asks for an address (not offered in the console: from the
+    /// device's menu and configuration window).
+    Dhcp,
 }
 
 impl Probe {
@@ -86,6 +89,7 @@ impl Probe {
         match self {
             Probe::Ping => sim::ping(topo, state, src, dst),
             Probe::Traceroute => sim::traceroute(topo, state, src, dst).0,
+            Probe::Dhcp => sim::dhcp(topo, state, src),
         }
     }
 }
@@ -347,8 +351,18 @@ impl App {
             );
             return;
         };
+        self.launch(self.probe, src, dst);
+    }
+
+    /// A host in DHCP mode releases its address and asks for one again, on the canvas.
+    pub fn request_address(&mut self, id: DeviceId) {
+        self.launch(Probe::Dhcp, id, std::net::Ipv4Addr::UNSPECIFIED);
+    }
+
+    /// Simulate `probe`, log it and play it on the canvas.
+    fn launch(&mut self, probe: Probe, src: DeviceId, dst: std::net::Ipv4Addr) {
         let initial = self.net.clone();
-        let run = self.probe.run(&self.topo, &initial, src, dst);
+        let run = probe.run(&self.topo, &initial, src, dst);
         self.net = run.final_state.clone();
         self.log.push(LogEntry::Line {
             text: run.header.clone(),
@@ -381,7 +395,7 @@ impl App {
             run,
             initial,
             dst,
-            probe: self.probe,
+            probe,
         });
     }
 

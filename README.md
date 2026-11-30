@@ -36,6 +36,7 @@ For a school or a whole machine, the Windows installer also runs silently or for
   - *Real time* plays the whole exchange at once. With **Explain every frame** on, the log lists each frame with the reason it was sent and its simplified headers (Ethernet, ARP, IPv4, ICMP).
   - *Step by step* stops after every step. Use **Next / Back / Play / First / Last** or the arrow keys to see the frames on the wire, why each was sent, and what each device did on receiving it. Click a frame to highlight it on the canvas. The inspector shows ARP caches and MAC tables as they were at that step.
 - **ARP caches and MAC tables**: hosts and routers keep an ARP cache and switches learn a MAC address table. Both survive between pings, so the second ping skips address resolution. They are shown in each device's configuration window. Clear one device by right-clicking it (**Clear ARP cache** / **Clear MAC table**), or all of them from the console or **Edit**.
+- **Undo and redo**: `Ctrl+Z` and `Ctrl+Y` (also in **Edit**) step back and forward through edits: placing, moving (one drag is one step), deleting, linking, and each value changed in a configuration window. Pings, ARP caches and MAC tables are not undone. Going back to the saved state clears the unsaved dot.
 - **Files**: New, Open, Save and Save as. Topologies are stored as readable, versioned JSON `.netlix` files. A file path given on the command line is opened at startup. If you try to close with unsaved changes, netlix asks first.
 - **Title bar**: netlix draws its own title bar instead of the system one. It holds the menus, the document name (with a dot when unsaved) and minimise / maximise / close. Drag it to move the window, double-click to maximise, and resize from any edge. On macOS the native window buttons are kept.
 - **First launch**: a welcome screen to choose the language and the theme, both applied live. The language is suggested from the system's. **Start with an example** opens the office topology.
@@ -67,6 +68,7 @@ You can also use **File → Load example** for the same topology.
 | `1`–`5` | Place PC / Server / Switch / Router / Internet |
 | `L`, `V`, `Esc` | Link tool, select tool, cancel |
 | `Del` | Delete selection |
+| `Ctrl+Z`, `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo, redo an edit |
 | `Ctrl+N/O/S`, `Ctrl+Shift+S` | New, open, save, save as |
 | `Ctrl+0` | Reset view |
 | `→` or `Space`, `←` | Next or previous step (step-by-step mode) |

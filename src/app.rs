@@ -127,6 +127,10 @@ impl Default for View {
 
 pub struct App {
     pub topo: Topology,
+    /// Undo and redo steps of `topo`.
+    pub history: crate::history::History,
+    /// `topo` as it is on disk (or empty for a new file): `dirty` is `topo != saved`.
+    saved: Topology,
     pub path: Option<PathBuf>,
     pub dirty: bool,
     pub tool: Tool,
@@ -176,6 +180,8 @@ impl App {
         theme::install(&cc.egui_ctx, prefs.dark);
         let mut app = Self {
             topo: Topology::default(),
+            history: crate::history::History::new(&Topology::default()),
+            saved: Topology::default(),
             path: None,
             dirty: false,
             tool: Tool::Select,
@@ -224,6 +230,9 @@ impl App {
     }
 
     fn replace_topology(&mut self, topo: Topology, path: Option<PathBuf>) {
+        self.history.reset(&topo);
+        // An example or a new file is not on disk, but has nothing to lose either.
+        self.saved = topo.clone();
         self.topo = topo;
         self.path = path;
         self.dirty = false;
@@ -259,6 +268,35 @@ impl App {
         self.selection = Selection::None;
         self.edit.reset();
         self.mark_dirty();
+    }
+
+    /// Go back one edit (`undo`) or forward again (`!undo`).
+    pub fn undo_redo(&mut self, undo: bool) {
+        let restored = if undo {
+            self.history.undo(&self.topo)
+        } else {
+            self.history.redo(&self.topo)
+        };
+        let Some(topo) = restored else {
+            return;
+        };
+        self.topo = topo;
+        // Whatever pointed into the old topology may be gone.
+        self.playback = None;
+        self.selection = Selection::None;
+        self.link_from = None;
+        self.edit.reset();
+        if self.config.is_some_and(|id| self.topo.device(id).is_none()) {
+            self.config = None;
+        }
+        if self
+            .ping_src
+            .is_some_and(|id| self.topo.device(id).is_none())
+        {
+            self.ping_src = None;
+        }
+        self.net.prune(&self.topo);
+        self.dirty = self.topo != self.saved;
     }
 
     pub fn send_ping(&mut self) {
@@ -554,6 +592,7 @@ impl App {
         match io::save(&path, &self.topo) {
             Ok(()) => {
                 self.path = Some(path);
+                self.saved = self.topo.clone();
                 self.dirty = false;
                 let name = self.file_name();
                 self.set_status(tf!("Enregistré : {name}", "Saved {name}"), false);
@@ -577,6 +616,24 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
+        // A text field has its own undo: leave Ctrl+Z to it while it has focus.
+        if !ctx.egui_wants_keyboard_input() && self.pending.is_none() {
+            let [redo_shift, undo, redo] = ctx.input_mut(|i| {
+                [
+                    i.consume_shortcut(&KeyboardShortcut::new(
+                        Modifiers::COMMAND | Modifiers::SHIFT,
+                        Key::Z,
+                    )),
+                    i.consume_shortcut(&cmd(Key::Z)),
+                    i.consume_shortcut(&cmd(Key::Y)),
+                ]
+            });
+            if undo {
+                self.undo_redo(true);
+            } else if redo || redo_shift {
+                self.undo_redo(false);
+            }
+        }
         let [save_as, save, open, new, reset] = ctx.input_mut(|i| {
             [
                 i.consume_shortcut(&KeyboardShortcut::new(
@@ -710,6 +767,29 @@ impl App {
                 }
             });
             ui.menu_button(tr("Édition", "Edit"), |ui| {
+                if ui
+                    .add_enabled(
+                        self.history.can_undo(&self.topo),
+                        egui::Button::new(tr("Annuler", "Undo")).shortcut_text(
+                            ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.undo_redo(true);
+                }
+                if ui
+                    .add_enabled(
+                        self.history.can_redo(),
+                        egui::Button::new(tr("Rétablir", "Redo")).shortcut_text(
+                            ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.undo_redo(false);
+                }
+                ui.separator();
                 let has_selection = self.selection != Selection::None;
                 if ui
                     .add_enabled(
@@ -797,6 +877,10 @@ impl App {
                 ui.label(tr(
                     "L  outil lien · V  sélection · Échap  annuler",
                     "L  link tool · V  select · Esc  cancel",
+                ));
+                ui.label(tr(
+                    "Ctrl+Z  annuler une modification · Ctrl+Y  rétablir",
+                    "Ctrl+Z  undo an edit · Ctrl+Y  redo",
                 ));
                 ui.label(tr(
                     "Molette pour zoomer · glisser le fond pour déplacer la vue",
@@ -972,5 +1056,12 @@ impl eframe::App for App {
 
         panels::config_window(self, &ctx);
         self.pending_modal(&ctx);
+
+        // One undo step per settled edit: not in the middle of a drag or of typing.
+        let settled = !ctx.input(|i| i.pointer.any_down()) && ctx.memory(|m| m.focused().is_none());
+        if settled {
+            self.history.commit(&self.topo);
+        }
+        self.dirty = self.topo != self.saved;
     }
 }

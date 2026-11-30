@@ -3,6 +3,7 @@
 mod app;
 mod canvas;
 mod examples;
+mod history;
 mod i18n;
 mod io;
 mod model;

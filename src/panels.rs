@@ -328,9 +328,18 @@ pub fn config_window(app: &mut App, ctx: &egui::Context) {
         .default_height(max_height)
         .max_height(max_height)
         .show(ctx, |ui| {
+            let locked = app.topo.is_locked(id);
+            if locked {
+                ui.label(theme::muted(tr(
+                    "Verrouillé par l'exercice : ses réglages se lisent mais ne se modifient pas.",
+                    "Locked by the exercise: its settings can be read, not changed.",
+                )));
+            }
             ScrollArea::vertical()
                 .auto_shrink([false, true])
-                .show(ui, |ui| device_form(app, ui, id));
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(!locked, |ui| device_form(app, ui, id));
+                });
         });
     if !open {
         app.config = None;

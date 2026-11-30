@@ -171,6 +171,11 @@ pub struct App {
     pub ping_dst: String,
     /// Ping or traceroute.
     pub probe: Probe,
+    /// The last exercise check (stale once the topology changes).
+    pub exercise_checked: Option<crate::exercise_ui::Checked>,
+    /// The exercise editor is open.
+    pub exercise_editor: bool,
+    pub goal_draft: crate::exercise_ui::GoalDraft,
     pub log: Vec<LogEntry>,
     pub playback: Option<Playback>,
     pub mode: SendMode,
@@ -223,6 +228,9 @@ impl App {
             ping_src: None,
             ping_dst: String::new(),
             probe: Probe::Ping,
+            exercise_checked: None,
+            exercise_editor: false,
+            goal_draft: Default::default(),
             log: Vec::new(),
             playback: None,
             mode: prefs.mode(),
@@ -277,9 +285,28 @@ impl App {
         self.net = sim::NetState::default();
         self.config = None;
         self.edit.reset();
+        self.exercise_checked = None;
+        self.exercise_editor = false;
     }
 
     pub fn delete_selection(&mut self) {
+        let locked = match self.selection {
+            Selection::Device(id) => self.topo.is_locked(id),
+            Selection::Link(i) => self.topo.links.get(i).is_some_and(|l| {
+                self.topo.is_locked(l.a.device) || self.topo.is_locked(l.b.device)
+            }),
+            _ => false,
+        };
+        if locked {
+            self.set_status(
+                tr(
+                    "Verrouillé par l'exercice : cet élément ne peut pas être supprimé.",
+                    "Locked by the exercise: this cannot be deleted.",
+                ),
+                true,
+            );
+            return;
+        }
         match self.selection {
             Selection::Device(id) => {
                 self.topo.remove_device(id);
@@ -786,6 +813,16 @@ impl App {
                 {
                     self.request(Pending::Open, &ctx);
                 }
+                if ui
+                    .button(if self.topo.exercise.is_some() {
+                        tr("Modifier l'exercice…", "Edit the exercise…")
+                    } else {
+                        tr("Créer un exercice…", "Create an exercise…")
+                    })
+                    .clicked()
+                {
+                    self.exercise_editor = true;
+                }
                 ui.menu_button(tr("Exemples", "Examples"), |ui| {
                     for (i, example) in examples::ALL.iter().enumerate() {
                         if ui.button(tr(example.name_fr, example.name_en)).clicked() {
@@ -1109,6 +1146,8 @@ impl eframe::App for App {
         titlebar::resize_edges(ui, window);
 
         panels::config_window(self, &ctx);
+        crate::exercise_ui::panel(self, &ctx);
+        crate::exercise_ui::editor(self, &ctx);
         self.pending_modal(&ctx);
 
         // One undo step per settled edit: not in the middle of a drag or of typing.

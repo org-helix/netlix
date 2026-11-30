@@ -317,6 +317,15 @@ fn handle_device(app: &mut App, xf: &Xform, id: DeviceId, resp: &egui::Response)
                 match app.link_from.take() {
                     None => app.link_from = Some(id),
                     Some(from) if from == id => {}
+                    Some(from) if app.topo.is_locked(from) || app.topo.is_locked(id) => {
+                        app.set_status(
+                            tr(
+                                "Verrouillé par l'exercice : ces appareils ne peuvent pas être reliés.",
+                                "Locked by the exercise: these devices cannot be linked.",
+                            ),
+                            true,
+                        );
+                    }
                     Some(from) => match app.topo.connect(from, id) {
                         Ok(i) => {
                             let l = app.topo.links[i];

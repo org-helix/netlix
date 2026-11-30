@@ -7,8 +7,8 @@ use std::path::Path;
 
 pub const EXTENSION: &str = "netlix";
 const FORMAT: &str = "netlix";
-/// 2 added DHCP (interface pools, hosts in DHCP mode), VLANs (switch port modes) and router
-/// subinterfaces. Version 1 files read as they are.
+/// 2 added DHCP (interface pools, hosts in DHCP mode), VLANs (switch port modes), router
+/// subinterfaces and exercises. Version 1 files read as they are.
 const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]

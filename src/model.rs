@@ -374,6 +374,9 @@ pub struct Topology {
     pub links: Vec<Link>,
     #[serde(default)]
     next_id: DeviceId,
+    /// Instructions, goals and locked devices, when the file is an exercise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exercise: Option<crate::exercise::Exercise>,
 }
 
 impl Topology {
@@ -414,6 +417,10 @@ impl Topology {
     pub fn remove_device(&mut self, id: DeviceId) {
         self.devices.retain(|d| d.id != id);
         self.links.retain(|l| !l.touches(id));
+        if let Some(ex) = &mut self.exercise {
+            ex.locked.retain(|x| *x != id);
+            ex.goals.retain(|g| !g.devices().contains(&id));
+        }
     }
 
     pub fn link_at(&self, ep: Endpoint) -> Option<(usize, &Link)> {

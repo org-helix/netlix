@@ -46,6 +46,14 @@ For a school or a whole machine, the Windows installer also runs silently or for
 - **Themes**: dark by default, light under **View → Dark mode**. The choice is remembered between sessions.
 - **Languages**: French (default) and English, under **View → Language** (**Affichage → Langue**). Everything is translated: menus, panels, error messages and the explanation of every frame. Switching language re-runs the ping being stepped through so its explanations follow. New devices are named in the current language (Routeur1 / Router1).
 
+## Exercises
+
+A `.netlix` file can be an exercise: instructions (in French and English), goals netlix checks, and devices the student cannot change.
+
+- **For the student**: the exercise opens in a window on the right with its instructions and goals. **Check** runs the pings each goal needs, from empty ARP caches, and ticks the goals that are met, without giving the answer. Locked devices can be inspected but not configured, deleted or relinked.
+- **For the teacher**: build the topology, then **File → Create an exercise…** Write the title and instructions, add goals (a ping succeeds, a ping fails, a device has a route to a network) and tick the devices to lock. The exercise is saved with the file; a file without one opens exactly as before.
+- **Three exercises are built in** under **File → Examples**: the missing gateway, the missing route (a traceroute shows where the packet stops) and the switching loop. Save one with **File → Save as** to hand it out.
+
 ## Simulation model
 
 | Device | Behaviour |

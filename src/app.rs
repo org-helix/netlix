@@ -67,6 +67,29 @@ pub enum SendMode {
     StepByStep,
 }
 
+/// What the Send button does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Probe {
+    Ping,
+    Traceroute,
+}
+
+impl Probe {
+    /// Simulate it. A traceroute's hops are in the run's `report`.
+    pub fn run(
+        self,
+        topo: &Topology,
+        state: &sim::NetState,
+        src: DeviceId,
+        dst: std::net::Ipv4Addr,
+    ) -> sim::Run {
+        match self {
+            Probe::Ping => sim::ping(topo, state, src, dst),
+            Probe::Traceroute => sim::traceroute(topo, state, src, dst).0,
+        }
+    }
+}
+
 /// A ping being shown on the canvas.
 pub struct Playback {
     pub run: sim::Run,
@@ -81,6 +104,7 @@ pub struct Playback {
     /// What the run was computed from, to compute it again in another language.
     initial: sim::NetState,
     dst: std::net::Ipv4Addr,
+    probe: Probe,
 }
 
 impl Playback {
@@ -140,6 +164,8 @@ pub struct App {
     pub status: Option<Status>,
     pub ping_src: Option<DeviceId>,
     pub ping_dst: String,
+    /// Ping or traceroute.
+    pub probe: Probe,
     pub log: Vec<LogEntry>,
     pub playback: Option<Playback>,
     pub mode: SendMode,
@@ -191,6 +217,7 @@ impl App {
             status: None,
             ping_src: None,
             ping_dst: String::new(),
+            probe: Probe::Ping,
             log: Vec::new(),
             playback: None,
             mode: prefs.mode(),
@@ -321,7 +348,7 @@ impl App {
             return;
         };
         let initial = self.net.clone();
-        let run = sim::ping(&self.topo, &initial, src, dst);
+        let run = self.probe.run(&self.topo, &initial, src, dst);
         self.net = run.final_state.clone();
         self.log.push(LogEntry::Line {
             text: run.header.clone(),
@@ -354,6 +381,7 @@ impl App {
             run,
             initial,
             dst,
+            probe: self.probe,
         });
     }
 
@@ -362,7 +390,7 @@ impl App {
     pub fn set_language(&mut self, lang: Lang) {
         i18n::set_lang(lang);
         if let Some(pb) = &mut self.playback {
-            pb.run = sim::ping(&self.topo, &pb.initial, pb.run.source, pb.dst);
+            pb.run = pb.probe.run(&self.topo, &pb.initial, pb.run.source, pb.dst);
             pb.step = pb.step.min(pb.run.steps.saturating_sub(1));
             pb.selected = None;
         }
@@ -390,6 +418,12 @@ impl App {
     }
 
     fn log_outcome(&mut self, run: &sim::Run) {
+        for (text, kind) in &run.report {
+            self.log.push(LogEntry::Line {
+                text: text.clone(),
+                kind: (*kind).into(),
+            });
+        }
         self.log.push(LogEntry::Line {
             text: run.summary.clone(),
             kind: if run.success {

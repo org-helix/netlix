@@ -1,6 +1,6 @@
 //! Side panels: toolbox (left), inspector (right), ping console (bottom).
 
-use crate::app::{App, LogEntry, LogKind, Selection, SendMode, Tool};
+use crate::app::{App, LogEntry, LogKind, Probe, Selection, SendMode, Tool};
 use crate::canvas::{draw_icon, frame_dot};
 use crate::i18n::tr;
 use crate::model::{
@@ -693,7 +693,20 @@ fn parse_route(dest: &str, mask: &str, hop: &str) -> Result<Route, String> {
 pub fn console(app: &mut App, ui: &mut Ui) {
     let mut send = false;
     ui.horizontal(|ui| {
-        ui.label(theme::title("Ping"));
+        let before = app.probe;
+        ui.selectable_value(&mut app.probe, Probe::Ping, theme::title("Ping"));
+        ui.selectable_value(
+            &mut app.probe,
+            Probe::Traceroute,
+            theme::title("Traceroute"),
+        )
+        .on_hover_text(tr(
+            "Montre chaque routeur traversé, saut par saut, grâce au TTL.",
+            "Shows every router on the way, hop by hop, using the TTL.",
+        ));
+        if app.probe != before {
+            app.playback = None;
+        }
         ui.add_space(8.0);
 
         let src_name = app
@@ -734,7 +747,11 @@ pub fn console(app: &mut App, ui: &mut Ui) {
                     }
                 }
             });
-        send |= theme::primary_button(ui, tr("Envoyer le ping", "Send ping")).clicked();
+        let label = match app.probe {
+            Probe::Ping => tr("Envoyer le ping", "Send ping"),
+            Probe::Traceroute => tr("Lancer le traceroute", "Run traceroute"),
+        };
+        send |= theme::primary_button(ui, label).clicked();
         if !app.log.is_empty()
             && theme::ghost_button(ui, tr("Effacer le journal", "Clear log")).clicked()
         {

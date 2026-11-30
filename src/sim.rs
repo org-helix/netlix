@@ -61,8 +61,16 @@ impl fmt::Display for Mac {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icmp {
-    EchoRequest { seq: u16 },
-    EchoReply { seq: u16 },
+    EchoRequest {
+        seq: u16,
+    },
+    EchoReply {
+        seq: u16,
+    },
+    /// Sent back by a router that dropped a packet whose TTL ran out (type 11).
+    TimeExceeded {
+        seq: u16,
+    },
 }
 
 impl Icmp {
@@ -70,6 +78,7 @@ impl Icmp {
         match self {
             Icmp::EchoRequest { .. } => tr("requête d'écho", "echo request"),
             Icmp::EchoReply { .. } => tr("réponse d'écho", "echo reply"),
+            Icmp::TimeExceeded { .. } => tr("« temps dépassé »", "\"time exceeded\""),
         }
     }
 }
@@ -195,6 +204,10 @@ impl Frame {
                         (tr("requête d'écho (8)", "echo request (8)"), seq)
                     }
                     Icmp::EchoReply { seq } => (tr("réponse d'écho (0)", "echo reply (0)"), seq),
+                    Icmp::TimeExceeded { seq } => (
+                        tr("temps dépassé (11), code 0", "time exceeded (11), code 0"),
+                        seq,
+                    ),
                 };
                 out.push(("ICMP", format!("type {kind}  id 1  seq {seq}")));
             }
@@ -314,6 +327,10 @@ pub struct Run {
     pub final_state: NetState,
     pub success: bool,
     pub summary: String,
+    /// Address of the router that answered "time exceeded" to the source, if one did.
+    pub time_exceeded_from: Option<Ipv4Addr>,
+    /// Lines to print before the summary (the hops of a traceroute).
+    pub report: Vec<(String, NoteKind)>,
 }
 
 impl Run {
@@ -332,6 +349,19 @@ impl Run {
 /// Simulate one ping from `src` to `dst`, starting from `state` (not modified:
 /// the caches after the run are in [`Run::final_state`]).
 pub fn ping(topo: &Topology, state: &NetState, src: DeviceId, dst: Ipv4Addr) -> Run {
+    probe(topo, state, src, dst, INITIAL_TTL, false)
+}
+
+/// One echo request sent with `ttl`. With `tracing`, a router answering "time exceeded"
+/// is the expected outcome of a traceroute probe, not a failure.
+fn probe(
+    topo: &Topology,
+    state: &NetState,
+    src: DeviceId,
+    dst: Ipv4Addr,
+    ttl: u8,
+    tracing: bool,
+) -> Run {
     let mut state = state.clone();
     state.prune(topo);
     state.seq = state.seq.wrapping_add(1);
@@ -355,6 +385,8 @@ pub fn ping(topo: &Topology, state: &NetState, src: DeviceId, dst: Ipv4Addr) -> 
         reply: None,
         failure: None,
         originating: true,
+        tracing,
+        time_exceeded_from: None,
     };
 
     match topo.device(src) {
@@ -414,7 +446,7 @@ pub fn ping(topo: &Topology, state: &NetState, src: DeviceId, dst: Ipv4Addr) -> 
                     Packet {
                         src: src_ip,
                         dst,
-                        ttl: INITIAL_TTL,
+                        ttl,
                         icmp: Icmp::EchoRequest { seq },
                     },
                 );
@@ -490,6 +522,164 @@ pub fn ping(topo: &Topology, state: &NetState, src: DeviceId, dst: Ipv4Addr) -> 
         final_state: e.state,
         success,
         summary,
+        time_exceeded_from: e.time_exceeded_from,
+        report: Vec::new(),
+    }
+}
+
+// ── Traceroute ─────────────────────────────────────────────────────────────
+
+/// Probes stop after this many hops.
+pub const MAX_HOPS: u8 = 16;
+
+/// One line of a traceroute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hop {
+    pub ttl: u8,
+    /// Who answered: the router's interface that received the probe, or the destination.
+    pub addr: Option<Ipv4Addr>,
+    pub device: Option<DeviceId>,
+    pub reached: bool,
+}
+
+/// A traceroute from `src` to `dst`: echo requests with a TTL of 1, 2, 3… Each router that
+/// drops one answers "time exceeded", which names it; the destination answers with an echo
+/// reply. The probes are played one after the other in a single [`Run`], ARP caches carrying
+/// over from one probe to the next. Stops at the destination, at the first hop that does not
+/// answer (`*`, with the reason), or after [`MAX_HOPS`].
+pub fn traceroute(
+    topo: &Topology,
+    state: &NetState,
+    src: DeviceId,
+    dst: Ipv4Addr,
+) -> (Run, Vec<Hop>) {
+    let src_name = topo.device(src).map_or("?", |d| d.name.as_str());
+    let header = tf!(
+        "Traceroute vers {dst} depuis {src_name} ({MAX_HOPS} sauts au plus)",
+        "Traceroute to {dst} from {src_name} ({MAX_HOPS} hops max)"
+    );
+    let mut merged = Run {
+        source: src,
+        header,
+        transmissions: Vec::new(),
+        notes: Vec::new(),
+        steps: 0,
+        states: Vec::new(),
+        final_state: state.clone(),
+        success: false,
+        summary: String::new(),
+        time_exceeded_from: None,
+        report: Vec::new(),
+    };
+    let mut hops = Vec::new();
+    let mut why = None;
+    for ttl in 1..=MAX_HOPS {
+        let run = probe(topo, &merged.final_state, src, dst, ttl, true);
+        let offset = merged.steps;
+        merged.notes.push(Note {
+            step: offset,
+            before_frames: offset == 0,
+            device: Some(src),
+            kind: NoteKind::Info,
+            text: tf!(
+                "Sonde {ttl} : une requête d'écho avec un TTL de {ttl}.",
+                "Probe {ttl}: an echo request with a TTL of {ttl}."
+            ),
+        });
+        merged
+            .transmissions
+            .extend(run.transmissions.iter().cloned().map(|mut t| {
+                t.step += offset;
+                t
+            }));
+        merged.notes.extend(run.notes.iter().cloned().map(|mut n| {
+            n.step += offset;
+            n.before_frames &= offset == 0;
+            n
+        }));
+        merged.states.extend(run.states.iter().cloned());
+        merged.steps += run.steps;
+        merged.final_state = run.final_state.clone();
+
+        let owner = |ip: Ipv4Addr| topo.devices.iter().find(|d| d.owns_ip(ip)).map(|d| d.id);
+        let hop = if run.success {
+            Hop {
+                ttl,
+                addr: Some(dst),
+                device: owner(dst),
+                reached: true,
+            }
+        } else if let Some(from) = run.time_exceeded_from {
+            Hop {
+                ttl,
+                addr: Some(from),
+                device: owner(from),
+                reached: false,
+            }
+        } else {
+            why = Some(run.summary.clone());
+            Hop {
+                ttl,
+                addr: None,
+                device: None,
+                reached: false,
+            }
+        };
+        let line = hop_line(topo, &hop);
+        merged.notes.push(Note {
+            step: merged.steps.saturating_sub(1),
+            before_frames: false,
+            device: hop.device,
+            kind: if hop.addr.is_some() {
+                NoteKind::Success
+            } else {
+                NoteKind::Failure
+            },
+            text: line.clone(),
+        });
+        merged.report.push((
+            line,
+            if hop.addr.is_some() {
+                NoteKind::Info
+            } else {
+                NoteKind::Failure
+            },
+        ));
+        let stop = hop.reached || hop.addr.is_none();
+        hops.push(hop);
+        if stop {
+            break;
+        }
+    }
+    let n = hops.len();
+    merged.success = hops.last().is_some_and(|h| h.reached);
+    merged.summary = if merged.success {
+        let frames = merged.transmissions.len();
+        tf!(
+            "{dst} atteint en {n} saut(s) · {frames} trames",
+            "{dst} reached in {n} hop(s) · {frames} frames"
+        )
+    } else if let Some(why) = why {
+        tf!(
+            "Traceroute arrêté au saut {n} (*) : {why}",
+            "Traceroute stopped at hop {n} (*): {why}"
+        )
+    } else {
+        tf!(
+            "{dst} n'est pas atteint après {MAX_HOPS} sauts (boucle de routage ?).",
+            "{dst} not reached after {MAX_HOPS} hops (routing loop?)."
+        )
+    };
+    (merged, hops)
+}
+
+/// "2  Routeur2 (10.0.12.2)", or "3  *".
+pub fn hop_line(topo: &Topology, hop: &Hop) -> String {
+    let ttl = hop.ttl;
+    match (hop.addr, hop.device.and_then(|d| topo.device(d))) {
+        (Some(addr), Some(dev)) => format!("{ttl:>2}  {} ({addr})", dev.name),
+        (Some(addr), None) => format!("{ttl:>2}  {addr}"),
+        (None, _) => format!("{ttl:>2}  *"),
     }
 }
 
@@ -509,6 +699,10 @@ struct Engine<'a> {
     reply: Option<Packet>,
     failure: Option<String>,
     originating: bool,
+    /// A traceroute probe: "time exceeded" is the expected answer.
+    tracing: bool,
+    /// Router address that sent "time exceeded" back to the source.
+    time_exceeded_from: Option<Ipv4Addr>,
 }
 
 impl Engine<'_> {
@@ -847,6 +1041,30 @@ impl Engine<'_> {
                                 "{me} receives an echo reply it was not waiting for."
                             ),
                         ),
+                        Icmp::TimeExceeded { seq } if dev.id == self.source && seq == self.seq => {
+                            self.time_exceeded_from = Some(from);
+                            let kind = if self.tracing {
+                                NoteKind::Info
+                            } else {
+                                NoteKind::Failure
+                            };
+                            self.note(
+                                Some(dev.id),
+                                kind,
+                                tf!(
+                                    "{me} reçoit un « temps dépassé » de {from} : sa requête s'est                                      arrêtée là, le TTL étant épuisé.",
+                                    "{me} receives \"time exceeded\" from {from}: its request                                      stopped there, its TTL used up."
+                                ),
+                            );
+                        }
+                        Icmp::TimeExceeded { .. } => self.note(
+                            Some(dev.id),
+                            NoteKind::Info,
+                            tf!(
+                                "{me} reçoit un « temps dépassé » qu'il n'attendait pas.",
+                                "{me} receives a \"time exceeded\" it was not waiting for."
+                            ),
+                        ),
                     }
                 } else if dev.kind.is_host() {
                     self.note(
@@ -858,14 +1076,43 @@ impl Engine<'_> {
                         ),
                     );
                 } else if pkt.ttl <= 1 {
-                    self.note(
-                        Some(dev.id),
-                        NoteKind::Failure,
-                        tf!(
-                            "TTL expiré sur {me} : le paquet pour {to} est jeté (boucle de routage ?).",
-                            "TTL expired at {me}: the packet for {to} is dropped (routing loop?)."
+                    let ingress = dev.interfaces[t.to.iface].ip.map(|c| c.addr);
+                    match (pkt.icmp, ingress) {
+                        // Never answer an error with an error.
+                        (Icmp::EchoRequest { seq } | Icmp::EchoReply { seq }, Some(ingress)) => {
+                            let kind = if self.tracing {
+                                NoteKind::Info
+                            } else {
+                                NoteKind::Failure
+                            };
+                            self.note(
+                                Some(dev.id),
+                                kind,
+                                tf!(
+                                    "TTL épuisé sur {me} : le paquet pour {to} est jeté, et {me}                                      renvoie un ICMP « temps dépassé » à {from} depuis {ingress}.",
+                                    "TTL used up at {me}: the packet for {to} is dropped, and {me}                                      sends an ICMP \"time exceeded\" back to {from} from {ingress}."
+                                ),
+                            );
+                            let id = dev.id;
+                            self.send_ip(
+                                id,
+                                Packet {
+                                    src: ingress,
+                                    dst: from,
+                                    ttl: INITIAL_TTL,
+                                    icmp: Icmp::TimeExceeded { seq },
+                                },
+                            );
+                        }
+                        _ => self.note(
+                            Some(dev.id),
+                            NoteKind::Failure,
+                            tf!(
+                                "TTL expiré sur {me} : le paquet pour {to} est jeté (boucle de routage ?).",
+                                "TTL expired at {me}: the packet for {to} is dropped (routing loop?)."
+                            ),
                         ),
-                    );
+                    }
                 } else {
                     let ttl = pkt.ttl - 1;
                     self.note(

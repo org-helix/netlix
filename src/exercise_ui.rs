@@ -139,6 +139,15 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
     }
     if !open {
         app.exercise_editor = false;
+        // Opening the editor creates an exercise: drop it if nothing was written.
+        if app
+            .topo
+            .exercise
+            .as_ref()
+            .is_some_and(|e| *e == Exercise::default())
+        {
+            app.topo.exercise = None;
+        }
     }
 }
 

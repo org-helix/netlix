@@ -1,6 +1,6 @@
 {
   "format": "netlix",
-  "version": 1,
+  "version": 2,
   "topology": {
     "devices": [
       {

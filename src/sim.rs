@@ -1799,8 +1799,8 @@ impl Engine<'_> {
                                 Some(dev.id),
                                 kind,
                                 tf!(
-                                    "TTL épuisé sur {me} : le paquet pour {to} est jeté, et {me}                                      renvoie un ICMP « temps dépassé » à {from} depuis {ingress}.",
-                                    "TTL used up at {me}: the packet for {to} is dropped, and {me}                                      sends an ICMP \"time exceeded\" back to {from} from {ingress}."
+                                    "TTL expiré sur {me} : le paquet pour {to} est jeté, et {me}                                      renvoie un ICMP « temps dépassé » à {from} depuis {ingress}.",
+                                    "TTL expired at {me}: the packet for {to} is dropped, and {me}                                      sends an ICMP \"time exceeded\" back to {from} from {ingress}."
                                 ),
                             );
                             let id = dev.id;

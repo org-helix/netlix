@@ -3,6 +3,9 @@
 mod app;
 mod canvas;
 mod examples;
+mod exercise;
+mod exercise_ui;
+mod history;
 mod i18n;
 mod io;
 mod model;

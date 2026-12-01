@@ -145,7 +145,7 @@ fn content(app: &mut App, ui: &mut Ui, width: f32) {
     // Enter starts, unless a choice has the keyboard focus (Enter then selects it).
     let enter = ctx.input(|i| i.key_pressed(Key::Enter)) && ctx.memory(|m| m.focused().is_none());
     if example {
-        app.load_example();
+        app.load_example(0);
     }
     if start || example || enter {
         app.welcome = false;

@@ -103,11 +103,141 @@ pub struct Interface {
     pub name: String,
     #[serde(default)]
     pub ip: Option<IpConfig>,
+    /// A DHCP server on this interface (routers, Internet and servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp: Option<DhcpPool>,
+    /// Switch ports: access to one VLAN, or a trunk carrying several (802.1Q).
+    #[serde(default, skip_serializing_if = "VlanMode::is_default")]
+    pub vlan: VlanMode,
+    /// Router ports: subinterfaces (`Gi0/0.10`), one per VLAN arriving tagged on a trunk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subifs: Vec<SubIf>,
 }
 
 impl Interface {
     pub fn new(name: String) -> Self {
-        Self { name, ip: None }
+        Self {
+            name,
+            ip: None,
+            dhcp: None,
+            vlan: VlanMode::default(),
+            subifs: Vec::new(),
+        }
+    }
+}
+
+/// VLAN 1 is where every port starts, as on a real switch.
+pub const DEFAULT_VLAN: u16 = 1;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum VlanMode {
+    /// Untagged frames, all in one VLAN.
+    Access(u16),
+    /// Frames of several VLANs, tagged with 802.1Q, except the native VLAN which goes
+    /// untagged. An empty `allowed` list carries every VLAN.
+    Trunk {
+        native: u16,
+        #[serde(default)]
+        allowed: Vec<u16>,
+    },
+}
+
+impl Default for VlanMode {
+    fn default() -> Self {
+        VlanMode::Access(DEFAULT_VLAN)
+    }
+}
+
+impl VlanMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether frames of `vlan` may cross this port.
+    pub fn carries(&self, vlan: u16) -> bool {
+        match self {
+            VlanMode::Access(v) => *v == vlan,
+            VlanMode::Trunk { allowed, .. } => allowed.is_empty() || allowed.contains(&vlan),
+        }
+    }
+
+    /// The 802.1Q tag a frame of `vlan` leaves this port with (none on access ports and for
+    /// a trunk's native VLAN).
+    pub fn tag(&self, vlan: u16) -> Option<u16> {
+        match self {
+            VlanMode::Access(_) => None,
+            VlanMode::Trunk { native, .. } => (vlan != *native).then_some(vlan),
+        }
+    }
+}
+
+/// A router subinterface: its own address, for the frames of one VLAN.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct SubIf {
+    pub vlan: u16,
+    #[serde(default)]
+    pub ip: Option<IpConfig>,
+}
+
+/// An interface as the IP layer sees it: a physical port (untagged), or one of its
+/// subinterfaces (tagged with `vlan`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Logical {
+    pub phys: usize,
+    pub vlan: Option<u16>,
+    pub ip: Option<IpConfig>,
+}
+
+fn default_lease() -> u32 {
+    1440
+}
+
+/// What a DHCP server hands out: `count` addresses from `start`, with the mask of the
+/// interface it serves, a default gateway and a lease time (shown, not counted down).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct DhcpPool {
+    pub start: Ipv4Addr,
+    pub count: u16,
+    #[serde(default)]
+    pub gateway: Option<Ipv4Addr>,
+    #[serde(default = "default_lease")]
+    pub lease_minutes: u32,
+}
+
+impl DhcpPool {
+    /// A sensible pool for an interface: 100 addresses from .100 of its network, with the
+    /// interface itself as gateway when it is a router.
+    pub fn suggested(iface: IpConfig, router: bool) -> Self {
+        let net = u32::from(iface.network());
+        let size = if iface.prefix >= 32 {
+            1
+        } else {
+            1u64 << (32 - iface.prefix)
+        };
+        let first = if size > 200 { net + 100 } else { net + 1 };
+        let last = (net as u64 + size).saturating_sub(2) as u32;
+        Self {
+            start: Ipv4Addr::from(first),
+            count: last.saturating_sub(first).saturating_add(1).min(100) as u16,
+            gateway: router.then_some(iface.addr),
+            lease_minutes: default_lease(),
+        }
+    }
+
+    pub fn addresses(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        let start = u32::from(self.start);
+        (0..u32::from(self.count)).filter_map(move |i| start.checked_add(i).map(Ipv4Addr::from))
+    }
+
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        let (s, x) = (u32::from(self.start), u32::from(ip));
+        x >= s && x - s < u32::from(self.count)
+    }
+
+    pub fn last(&self) -> Ipv4Addr {
+        Ipv4Addr::from(
+            u32::from(self.start).saturating_add(u32::from(self.count).saturating_sub(1)),
+        )
     }
 }
 
@@ -138,13 +268,43 @@ pub struct Device {
     /// Static routes (routers and Internet only).
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// Hosts only: get the address, mask and gateway from a DHCP server instead of
+    /// `interfaces[0].ip` and `gateway`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dhcp_client: bool,
 }
 
 impl Device {
-    pub fn owns_ip(&self, ip: Ipv4Addr) -> bool {
-        self.interfaces
-            .iter()
-            .any(|i| i.ip.is_some_and(|c| c.addr == ip))
+    /// Physical interfaces first (same indices), then every subinterface, port by port.
+    pub fn logical(&self) -> Vec<Logical> {
+        let phys = self.interfaces.iter().enumerate().map(|(i, x)| Logical {
+            phys: i,
+            vlan: None,
+            ip: x.ip,
+        });
+        let subs = self.interfaces.iter().enumerate().flat_map(|(i, x)| {
+            x.subifs.iter().map(move |s| Logical {
+                phys: i,
+                vlan: Some(s.vlan),
+                ip: s.ip,
+            })
+        });
+        phys.chain(subs).collect()
+    }
+
+    /// "Gi0/0" for a port, "Gi0/0.10" for a subinterface.
+    pub fn logical_name(&self, index: usize) -> String {
+        match self.logical().get(index) {
+            Some(Logical {
+                phys, vlan: None, ..
+            }) => self.interfaces[*phys].name.clone(),
+            Some(Logical {
+                phys,
+                vlan: Some(v),
+                ..
+            }) => format!("{}.{v}", self.interfaces[*phys].name),
+            None => "?".into(),
+        }
     }
 }
 
@@ -214,6 +374,9 @@ pub struct Topology {
     pub links: Vec<Link>,
     #[serde(default)]
     next_id: DeviceId,
+    /// Instructions, goals and locked devices, when the file is an exercise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exercise: Option<crate::exercise::Exercise>,
 }
 
 impl Topology {
@@ -239,6 +402,7 @@ impl Topology {
             interfaces: kind.default_interfaces(),
             gateway: None,
             routes: Vec::new(),
+            dhcp_client: false,
         });
         id
     }
@@ -253,6 +417,10 @@ impl Topology {
     pub fn remove_device(&mut self, id: DeviceId) {
         self.devices.retain(|d| d.id != id);
         self.links.retain(|l| !l.touches(id));
+        if let Some(ex) = &mut self.exercise {
+            ex.locked.retain(|x| *x != id);
+            ex.goals.retain(|g| !g.devices().contains(&id));
+        }
     }
 
     pub fn link_at(&self, ep: Endpoint) -> Option<(usize, &Link)> {

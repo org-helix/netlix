@@ -28,7 +28,8 @@ pub enum Selection {
 enum Pending {
     New,
     Open,
-    Example,
+    /// Index into [`examples::ALL`].
+    Example(usize),
     Quit,
 }
 
@@ -67,6 +68,33 @@ pub enum SendMode {
     StepByStep,
 }
 
+/// What the Send button does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Probe {
+    Ping,
+    Traceroute,
+    /// A host in DHCP mode asks for an address (not offered in the console: from the
+    /// device's menu and configuration window).
+    Dhcp,
+}
+
+impl Probe {
+    /// Simulate it. A traceroute's hops are in the run's `report`.
+    pub fn run(
+        self,
+        topo: &Topology,
+        state: &sim::NetState,
+        src: DeviceId,
+        dst: std::net::Ipv4Addr,
+    ) -> sim::Run {
+        match self {
+            Probe::Ping => sim::ping(topo, state, src, dst),
+            Probe::Traceroute => sim::traceroute(topo, state, src, dst).0,
+            Probe::Dhcp => sim::dhcp(topo, state, src),
+        }
+    }
+}
+
 /// A ping being shown on the canvas.
 pub struct Playback {
     pub run: sim::Run,
@@ -81,6 +109,7 @@ pub struct Playback {
     /// What the run was computed from, to compute it again in another language.
     initial: sim::NetState,
     dst: std::net::Ipv4Addr,
+    probe: Probe,
 }
 
 impl Playback {
@@ -127,6 +156,10 @@ impl Default for View {
 
 pub struct App {
     pub topo: Topology,
+    /// Undo and redo steps of `topo`.
+    pub history: crate::history::History,
+    /// `topo` as it is on disk (or empty for a new file): `dirty` is `topo != saved`.
+    saved: Topology,
     pub path: Option<PathBuf>,
     pub dirty: bool,
     pub tool: Tool,
@@ -136,6 +169,13 @@ pub struct App {
     pub status: Option<Status>,
     pub ping_src: Option<DeviceId>,
     pub ping_dst: String,
+    /// Ping or traceroute.
+    pub probe: Probe,
+    /// The last exercise check (stale once the topology changes).
+    pub exercise_checked: Option<crate::exercise_ui::Checked>,
+    /// The exercise editor is open.
+    pub exercise_editor: bool,
+    pub goal_draft: crate::exercise_ui::GoalDraft,
     pub log: Vec<LogEntry>,
     pub playback: Option<Playback>,
     pub mode: SendMode,
@@ -176,6 +216,8 @@ impl App {
         theme::install(&cc.egui_ctx, prefs.dark);
         let mut app = Self {
             topo: Topology::default(),
+            history: crate::history::History::new(&Topology::default()),
+            saved: Topology::default(),
             path: None,
             dirty: false,
             tool: Tool::Select,
@@ -185,6 +227,10 @@ impl App {
             status: None,
             ping_src: None,
             ping_dst: String::new(),
+            probe: Probe::Ping,
+            exercise_checked: None,
+            exercise_editor: false,
+            goal_draft: Default::default(),
             log: Vec::new(),
             playback: None,
             mode: prefs.mode(),
@@ -224,6 +270,9 @@ impl App {
     }
 
     fn replace_topology(&mut self, topo: Topology, path: Option<PathBuf>) {
+        self.history.reset(&topo);
+        // An example or a new file is not on disk, but has nothing to lose either.
+        self.saved = topo.clone();
         self.topo = topo;
         self.path = path;
         self.dirty = false;
@@ -236,9 +285,28 @@ impl App {
         self.net = sim::NetState::default();
         self.config = None;
         self.edit.reset();
+        self.exercise_checked = None;
+        self.exercise_editor = false;
     }
 
     pub fn delete_selection(&mut self) {
+        let locked = match self.selection {
+            Selection::Device(id) => self.topo.is_locked(id),
+            Selection::Link(i) => self.topo.links.get(i).is_some_and(|l| {
+                self.topo.is_locked(l.a.device) || self.topo.is_locked(l.b.device)
+            }),
+            _ => false,
+        };
+        if locked {
+            self.set_status(
+                tr(
+                    "Verrouillé par l'exercice : cet élément ne peut pas être supprimé.",
+                    "Locked by the exercise: this cannot be deleted.",
+                ),
+                true,
+            );
+            return;
+        }
         match self.selection {
             Selection::Device(id) => {
                 self.topo.remove_device(id);
@@ -259,6 +327,35 @@ impl App {
         self.selection = Selection::None;
         self.edit.reset();
         self.mark_dirty();
+    }
+
+    /// Go back one edit (`undo`) or forward again (`!undo`).
+    pub fn undo_redo(&mut self, undo: bool) {
+        let restored = if undo {
+            self.history.undo(&self.topo)
+        } else {
+            self.history.redo(&self.topo)
+        };
+        let Some(topo) = restored else {
+            return;
+        };
+        self.topo = topo;
+        // Whatever pointed into the old topology may be gone.
+        self.playback = None;
+        self.selection = Selection::None;
+        self.link_from = None;
+        self.edit.reset();
+        if self.config.is_some_and(|id| self.topo.device(id).is_none()) {
+            self.config = None;
+        }
+        if self
+            .ping_src
+            .is_some_and(|id| self.topo.device(id).is_none())
+        {
+            self.ping_src = None;
+        }
+        self.net.prune(&self.topo);
+        self.dirty = self.topo != self.saved;
     }
 
     pub fn send_ping(&mut self) {
@@ -282,8 +379,18 @@ impl App {
             );
             return;
         };
+        self.launch(self.probe, src, dst);
+    }
+
+    /// A host in DHCP mode releases its address and asks for one again, on the canvas.
+    pub fn request_address(&mut self, id: DeviceId) {
+        self.launch(Probe::Dhcp, id, std::net::Ipv4Addr::UNSPECIFIED);
+    }
+
+    /// Simulate `probe`, log it and play it on the canvas.
+    fn launch(&mut self, probe: Probe, src: DeviceId, dst: std::net::Ipv4Addr) {
         let initial = self.net.clone();
-        let run = sim::ping(&self.topo, &initial, src, dst);
+        let run = probe.run(&self.topo, &initial, src, dst);
         self.net = run.final_state.clone();
         self.log.push(LogEntry::Line {
             text: run.header.clone(),
@@ -316,6 +423,7 @@ impl App {
             run,
             initial,
             dst,
+            probe,
         });
     }
 
@@ -324,7 +432,7 @@ impl App {
     pub fn set_language(&mut self, lang: Lang) {
         i18n::set_lang(lang);
         if let Some(pb) = &mut self.playback {
-            pb.run = sim::ping(&self.topo, &pb.initial, pb.run.source, pb.dst);
+            pb.run = pb.probe.run(&self.topo, &pb.initial, pb.run.source, pb.dst);
             pb.step = pb.step.min(pb.run.steps.saturating_sub(1));
             pb.selected = None;
         }
@@ -352,6 +460,12 @@ impl App {
     }
 
     fn log_outcome(&mut self, run: &sim::Run) {
+        for (text, kind) in &run.report {
+            self.log.push(LogEntry::Line {
+                text: text.clone(),
+                kind: (*kind).into(),
+            });
+        }
         self.log.push(LogEntry::Line {
             text: run.summary.clone(),
             kind: if run.success {
@@ -492,7 +606,7 @@ impl App {
                     self.open_path(path);
                 }
             }
-            Pending::Example => self.load_example(),
+            Pending::Example(i) => self.load_example(i),
             Pending::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -501,10 +615,11 @@ impl App {
     }
 
     /// Replace the canvas with the office example, ready to ping the Internet.
-    pub fn load_example(&mut self) {
-        self.replace_topology(examples::office(), None);
+    pub fn load_example(&mut self, index: usize) {
+        let example = &examples::ALL[index.min(examples::ALL.len() - 1)];
+        self.replace_topology((example.build)(), None);
         self.ping_src = self.topo.devices.first().map(|d| d.id);
-        self.ping_dst = "8.8.8.8".into();
+        self.ping_dst = example.ping_dst.into();
         self.set_status(
             tr(
                 "Exemple chargé. Cliquez sur « Envoyer le ping » pour l'essayer.",
@@ -554,6 +669,7 @@ impl App {
         match io::save(&path, &self.topo) {
             Ok(()) => {
                 self.path = Some(path);
+                self.saved = self.topo.clone();
                 self.dirty = false;
                 let name = self.file_name();
                 self.set_status(tf!("Enregistré : {name}", "Saved {name}"), false);
@@ -577,6 +693,24 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
+        // A text field has its own undo: leave Ctrl+Z to it while it has focus.
+        if !ctx.egui_wants_keyboard_input() && self.pending.is_none() {
+            let [redo_shift, undo, redo] = ctx.input_mut(|i| {
+                [
+                    i.consume_shortcut(&KeyboardShortcut::new(
+                        Modifiers::COMMAND | Modifiers::SHIFT,
+                        Key::Z,
+                    )),
+                    i.consume_shortcut(&cmd(Key::Z)),
+                    i.consume_shortcut(&cmd(Key::Y)),
+                ]
+            });
+            if undo {
+                self.undo_redo(true);
+            } else if redo || redo_shift {
+                self.undo_redo(false);
+            }
+        }
         let [save_as, save, open, new, reset] = ctx.input_mut(|i| {
             [
                 i.consume_shortcut(&KeyboardShortcut::new(
@@ -679,9 +813,23 @@ impl App {
                 {
                     self.request(Pending::Open, &ctx);
                 }
-                if ui.button(tr("Charger l'exemple", "Load example")).clicked() {
-                    self.request(Pending::Example, &ctx);
+                if ui
+                    .button(if self.topo.exercise.is_some() {
+                        tr("Modifier l'exercice…", "Edit the exercise…")
+                    } else {
+                        tr("Créer un exercice…", "Create an exercise…")
+                    })
+                    .clicked()
+                {
+                    self.exercise_editor = true;
                 }
+                ui.menu_button(tr("Exemples", "Examples"), |ui| {
+                    for (i, example) in examples::ALL.iter().enumerate() {
+                        if ui.button(tr(example.name_fr, example.name_en)).clicked() {
+                            self.request(Pending::Example(i), &ctx);
+                        }
+                    }
+                });
                 ui.separator();
                 if ui
                     .add(egui::Button::new(tr("Enregistrer", "Save")).shortcut_text(
@@ -710,6 +858,29 @@ impl App {
                 }
             });
             ui.menu_button(tr("Édition", "Edit"), |ui| {
+                if ui
+                    .add_enabled(
+                        self.history.can_undo(&self.topo),
+                        egui::Button::new(tr("Annuler", "Undo")).shortcut_text(
+                            ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.undo_redo(true);
+                }
+                if ui
+                    .add_enabled(
+                        self.history.can_redo(),
+                        egui::Button::new(tr("Rétablir", "Redo")).shortcut_text(
+                            ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.undo_redo(false);
+                }
+                ui.separator();
                 let has_selection = self.selection != Selection::None;
                 if ui
                     .add_enabled(
@@ -797,6 +968,10 @@ impl App {
                 ui.label(tr(
                     "L  outil lien · V  sélection · Échap  annuler",
                     "L  link tool · V  select · Esc  cancel",
+                ));
+                ui.label(tr(
+                    "Ctrl+Z  annuler une modification · Ctrl+Y  rétablir",
+                    "Ctrl+Z  undo an edit · Ctrl+Y  redo",
                 ));
                 ui.label(tr(
                     "Molette pour zoomer · glisser le fond pour déplacer la vue",
@@ -971,6 +1146,15 @@ impl eframe::App for App {
         titlebar::resize_edges(ui, window);
 
         panels::config_window(self, &ctx);
+        crate::exercise_ui::panel(self, &ctx);
+        crate::exercise_ui::editor(self, &ctx);
         self.pending_modal(&ctx);
+
+        // One undo step per settled edit: not in the middle of a drag or of typing.
+        let settled = !ctx.input(|i| i.pointer.any_down()) && ctx.memory(|m| m.focused().is_none());
+        if settled {
+            self.history.commit(&self.topo);
+        }
+        self.dirty = self.topo != self.saved;
     }
 }

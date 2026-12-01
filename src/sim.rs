@@ -13,7 +13,7 @@
 //! ARP caches and MAC tables live in [`NetState`], which survives between pings.
 
 use crate::i18n::tr;
-use crate::model::{DeviceId, Endpoint, Topology};
+use crate::model::{Device, DeviceId, Endpoint, IpConfig, Topology, VlanMode};
 use crate::tf;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -61,8 +61,16 @@ impl fmt::Display for Mac {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icmp {
-    EchoRequest { seq: u16 },
-    EchoReply { seq: u16 },
+    EchoRequest {
+        seq: u16,
+    },
+    EchoReply {
+        seq: u16,
+    },
+    /// Sent back by a router that dropped a packet whose TTL ran out (type 11).
+    TimeExceeded {
+        seq: u16,
+    },
 }
 
 impl Icmp {
@@ -70,6 +78,7 @@ impl Icmp {
         match self {
             Icmp::EchoRequest { .. } => tr("requête d'écho", "echo request"),
             Icmp::EchoReply { .. } => tr("réponse d'écho", "echo reply"),
+            Icmp::TimeExceeded { .. } => tr("« temps dépassé »", "\"time exceeded\""),
         }
     }
 }
@@ -89,6 +98,45 @@ pub enum ArpOp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DhcpOp {
+    Discover,
+    Offer,
+    Request,
+    Ack,
+}
+
+impl DhcpOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            DhcpOp::Discover => "DHCPDISCOVER",
+            DhcpOp::Offer => "DHCPOFFER",
+            DhcpOp::Request => "DHCPREQUEST",
+            DhcpOp::Ack => "DHCPACK",
+        }
+    }
+
+    /// Sent by the client (UDP 68 → 67) rather than by the server.
+    pub fn is_from_client(self) -> bool {
+        matches!(self, DhcpOp::Discover | DhcpOp::Request)
+    }
+}
+
+/// A DHCP message, carried in UDP over IPv4 (simplified: only the fields the exchange needs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Dhcp {
+    pub op: DhcpOp,
+    pub xid: u32,
+    /// The client's MAC address (chaddr).
+    pub client: Mac,
+    /// Offered or granted address and mask (yiaddr), or the one requested.
+    pub ip: Option<IpConfig>,
+    pub gateway: Option<Ipv4Addr>,
+    /// Which server made the offer (server identifier).
+    pub server: Option<Ipv4Addr>,
+    pub lease_minutes: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Payload {
     Arp {
         op: ArpOp,
@@ -98,12 +146,15 @@ pub enum Payload {
         target_ip: Ipv4Addr,
     },
     Ip(Packet),
+    Dhcp(Dhcp),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Frame {
     pub src: Mac,
     pub dst: Mac,
+    /// 802.1Q tag on the wire, if any (set when the frame leaves a port).
+    pub vlan: Option<u16>,
     pub payload: Payload,
 }
 
@@ -113,6 +164,7 @@ pub enum FrameKind {
     Arp,
     Request,
     Reply,
+    Dhcp,
 }
 
 impl Frame {
@@ -124,6 +176,7 @@ impl Frame {
                 ..
             }) => FrameKind::Request,
             Payload::Ip(_) => FrameKind::Reply,
+            Payload::Dhcp(_) => FrameKind::Dhcp,
         }
     }
 
@@ -149,6 +202,33 @@ impl Frame {
                 "ARP reply: {sender_ip} is at {sender_mac}"
             ),
             Payload::Ip(p) => format!("ICMP {} {} → {}", p.icmp.label(), p.src, p.dst),
+            Payload::Dhcp(d) => {
+                let (op, client) = (d.op.name(), d.client);
+                match (d.op, d.ip, d.server) {
+                    (DhcpOp::Discover, ..) => tf!(
+                        "{op} : {client} cherche un serveur DHCP",
+                        "{op}: {client} looks for a DHCP server"
+                    ),
+                    (DhcpOp::Offer, Some(ip), Some(server)) => tf!(
+                        "{op} : {server} propose {}/{} à {client}",
+                        "{op}: {server} offers {}/{} to {client}",
+                        ip.addr,
+                        ip.prefix
+                    ),
+                    (DhcpOp::Request, Some(ip), Some(server)) => tf!(
+                        "{op} : {client} demande {} à {server}",
+                        "{op}: {client} asks {server} for {}",
+                        ip.addr
+                    ),
+                    (DhcpOp::Ack, Some(ip), Some(server)) => tf!(
+                        "{op} : {server} attribue {}/{} à {client}",
+                        "{op}: {server} grants {}/{} to {client}",
+                        ip.addr,
+                        ip.prefix
+                    ),
+                    _ => op.to_owned(),
+                }
+            }
         }
     }
 
@@ -156,12 +236,15 @@ impl Frame {
     pub fn layers(&self) -> Vec<(&'static str, String)> {
         let ethertype = match self.payload {
             Payload::Arp { .. } => "ARP (0x0806)",
-            Payload::Ip(_) => "IPv4 (0x0800)",
+            Payload::Ip(_) | Payload::Dhcp(_) => "IPv4 (0x0800)",
         };
         let mut out = vec![(
             "Ethernet",
             format!("dst {}  src {}  type {ethertype}", self.dst, self.src),
         )];
+        if let Some(v) = self.vlan {
+            out.push(("802.1Q", format!("VLAN {v}")));
+        }
         match self.payload {
             Payload::Arp {
                 op,
@@ -195,8 +278,48 @@ impl Frame {
                         (tr("requête d'écho (8)", "echo request (8)"), seq)
                     }
                     Icmp::EchoReply { seq } => (tr("réponse d'écho (0)", "echo reply (0)"), seq),
+                    Icmp::TimeExceeded { seq } => (
+                        tr("temps dépassé (11), code 0", "time exceeded (11), code 0"),
+                        seq,
+                    ),
                 };
                 out.push(("ICMP", format!("type {kind}  id 1  seq {seq}")));
+            }
+            Payload::Dhcp(d) => {
+                let any = Ipv4Addr::UNSPECIFIED;
+                let (src, dst, ports) = if d.op.is_from_client() {
+                    (any, Ipv4Addr::BROADCAST, "68 → 67")
+                } else {
+                    (
+                        d.server.unwrap_or(any),
+                        d.ip.map_or(Ipv4Addr::BROADCAST, |c| c.addr),
+                        "67 → 68",
+                    )
+                };
+                out.push((
+                    "IPv4",
+                    format!("src {src}  dst {dst}  ttl 64  proto UDP (17)"),
+                ));
+                out.push(("UDP", tf!("ports {ports}", "ports {ports}")));
+                let yiaddr =
+                    d.ip.map_or_else(|| "0.0.0.0".into(), |c| format!("{}/{}", c.addr, c.prefix));
+                let mut fields = format!(
+                    "{}  xid {:08x}  chaddr {}  yiaddr {yiaddr}",
+                    d.op.name(),
+                    d.xid,
+                    d.client
+                );
+                if let Some(server) = d.server {
+                    fields += &tf!("  serveur {server}", "  server {server}");
+                }
+                if let Some(gw) = d.gateway {
+                    fields += &tf!("  routeur {gw}", "  router {gw}");
+                }
+                if d.lease_minutes > 0 {
+                    let m = d.lease_minutes;
+                    fields += &tf!("  bail {m} min", "  lease {m} min");
+                }
+                out.push(("DHCP", fields));
             }
         }
         out
@@ -212,15 +335,64 @@ pub struct ArpEntry {
     pub iface: usize,
 }
 
-/// ARP caches of hosts and routers, MAC tables of switches.
+/// An address a host got from a DHCP server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Lease {
+    pub ip: IpConfig,
+    pub gateway: Option<Ipv4Addr>,
+    pub server: Ipv4Addr,
+    pub minutes: u32,
+}
+
+/// ARP caches of hosts and routers, MAC tables of switches, DHCP leases and bindings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetState {
     pub arp: BTreeMap<DeviceId, BTreeMap<Ipv4Addr, ArpEntry>>,
-    pub mac_tables: BTreeMap<DeviceId, BTreeMap<Mac, usize>>,
+    /// Per switch: (VLAN, MAC) → port.
+    pub mac_tables: BTreeMap<DeviceId, BTreeMap<(u16, Mac), usize>>,
+    /// Addresses hosts in DHCP mode obtained.
+    pub leases: BTreeMap<DeviceId, Lease>,
+    /// Addresses each DHCP server (device, interface) handed out, by client MAC.
+    pub bindings: BTreeMap<(DeviceId, usize), BTreeMap<Mac, Ipv4Addr>>,
     seq: u16,
 }
 
 impl NetState {
+    /// The address of an interface as the network sees it: a DHCP host's lease, or the
+    /// configured address.
+    pub fn iface_ip(&self, dev: &Device, iface: usize) -> Option<IpConfig> {
+        if dev.dhcp_client && iface == 0 {
+            self.leases.get(&dev.id).map(|l| l.ip)
+        } else {
+            dev.logical().get(iface).and_then(|l| l.ip)
+        }
+    }
+
+    /// A host's default gateway: from its lease in DHCP mode.
+    pub fn gateway(&self, dev: &Device) -> Option<Ipv4Addr> {
+        if dev.dhcp_client {
+            self.leases.get(&dev.id).and_then(|l| l.gateway)
+        } else {
+            dev.gateway
+        }
+    }
+
+    pub fn owns(&self, dev: &Device, ip: Ipv4Addr) -> bool {
+        (0..dev.logical().len()).any(|i| self.iface_ip(dev, i).is_some_and(|c| c.addr == ip))
+    }
+
+    /// Forget a host's lease (and the server's binding for it), so it asks again.
+    pub fn release(&mut self, dev: DeviceId) {
+        self.leases.remove(&dev);
+        let mac = Mac::of(Endpoint {
+            device: dev,
+            iface: 0,
+        });
+        for table in self.bindings.values_mut() {
+            table.remove(&mac);
+        }
+    }
+
     /// Empty one device's ARP cache, or every cache with `None`.
     pub fn clear_arp(&mut self, device: Option<DeviceId>) {
         match device {
@@ -247,24 +419,50 @@ impl NetState {
         let mut pairs = HashSet::new();
         let mut macs = HashSet::new();
         for dev in &topo.devices {
-            for (iface, i) in dev.interfaces.iter().enumerate() {
+            for l in dev.logical() {
                 let mac = Mac::of(Endpoint {
                     device: dev.id,
-                    iface,
+                    iface: l.phys,
                 });
                 macs.insert(mac);
-                if let Some(c) = i.ip {
+                if let Some(c) = l.ip {
                     pairs.insert((c.addr, mac));
                 }
             }
         }
+        for (&id, lease) in &self.leases {
+            pairs.insert((
+                lease.ip.addr,
+                Mac::of(Endpoint {
+                    device: id,
+                    iface: 0,
+                }),
+            ));
+        }
+        self.leases
+            .retain(|&d, _| topo.device(d).is_some_and(|x| x.dhcp_client));
+        self.bindings.retain(|&(d, i), table| {
+            let pool = topo
+                .device(d)
+                .and_then(|x| x.interfaces.get(i))
+                .and_then(|x| x.dhcp);
+            table.retain(|mac, ip| macs.contains(mac) && pool.is_some_and(|p| p.contains(*ip)));
+            !table.is_empty()
+        });
         let linked = |device, iface| topo.is_linked(Endpoint { device, iface });
+        // ARP entries remember the logical interface (a subinterface may carry them).
+        let phys = |d: DeviceId, l: usize| {
+            topo.device(d)
+                .and_then(|x| x.logical().get(l).map(|l| l.phys))
+        };
         self.arp.retain(|&d, table| {
-            table.retain(|ip, e| pairs.contains(&(*ip, e.mac)) && linked(d, e.iface));
+            table.retain(|ip, e| {
+                pairs.contains(&(*ip, e.mac)) && phys(d, e.iface).is_some_and(|p| linked(d, p))
+            });
             !table.is_empty() && topo.device(d).is_some_and(|x| !x.kind.is_switch())
         });
         self.mac_tables.retain(|&d, table| {
-            table.retain(|mac, port| macs.contains(mac) && linked(d, *port));
+            table.retain(|(_, mac), port| macs.contains(mac) && linked(d, *port));
             !table.is_empty() && topo.device(d).is_some_and(|x| x.kind.is_switch())
         });
     }
@@ -314,6 +512,10 @@ pub struct Run {
     pub final_state: NetState,
     pub success: bool,
     pub summary: String,
+    /// Address of the router that answered "time exceeded" to the source, if one did.
+    pub time_exceeded_from: Option<Ipv4Addr>,
+    /// Lines to print before the summary (the hops of a traceroute).
+    pub report: Vec<(String, NoteKind)>,
 }
 
 impl Run {
@@ -332,6 +534,19 @@ impl Run {
 /// Simulate one ping from `src` to `dst`, starting from `state` (not modified:
 /// the caches after the run are in [`Run::final_state`]).
 pub fn ping(topo: &Topology, state: &NetState, src: DeviceId, dst: Ipv4Addr) -> Run {
+    probe(topo, state, src, dst, INITIAL_TTL, false)
+}
+
+/// One echo request sent with `ttl`. With `tracing`, a router answering "time exceeded"
+/// is the expected outcome of a traceroute probe, not a failure.
+fn probe(
+    topo: &Topology,
+    state: &NetState,
+    src: DeviceId,
+    dst: Ipv4Addr,
+    ttl: u8,
+    tracing: bool,
+) -> Run {
     let mut state = state.clone();
     state.prune(topo);
     state.seq = state.seq.wrapping_add(1);
@@ -342,154 +557,352 @@ pub fn ping(topo: &Topology, state: &NetState, src: DeviceId, dst: Ipv4Addr) -> 
         "Pinging {dst} from {src_name}"
     );
 
-    let mut e = Engine {
-        topo,
-        state,
-        tx: Vec::new(),
-        notes: Vec::new(),
-        out_step: 0,
-        note_step: 0,
-        pending: BTreeMap::new(),
-        source: src,
-        seq,
-        reply: None,
-        failure: None,
-        originating: true,
-    };
+    let mut e = Engine::new(topo, state, src, header, tracing);
+    e.seq = seq;
 
     match topo.device(src) {
-        None => e.note(
-            None,
-            NoteKind::Failure,
-            tr("Appareil source inconnu.", "Unknown source device.").into(),
-        ),
-        Some(d) if d.kind.is_switch() => e.note(
-            Some(src),
-            NoteKind::Failure,
-            tr(
-                "Un switch n'a pas d'adresse IP. Lancez le ping depuis un PC, un serveur ou un routeur.",
-                "A switch has no IP address. Ping from a PC, server or router.",
-            )
-            .into(),
-        ),
-        Some(d) if d.owns_ip(dst) => {
-            e.note(
-                Some(src),
-                NoteKind::Success,
-                {
-                    let name = &d.name;
-                    tf!(
-                        "{name} possède {dst} : il se répond à lui-même, rien ne passe sur le câble.",
-                        "{name} owns {dst}: it answers itself, nothing goes on the wire."
-                    )
-                },
-            );
-            e.reply = Some(Packet {
-                src: dst,
-                dst,
-                ttl: INITIAL_TTL,
-                icmp: Icmp::EchoReply { seq },
-            });
+        Some(d) if d.dhcp_client && !e.state.leases.contains_key(&src) => {
+            e.start_dhcp(src, Some((dst, ttl)));
         }
-        Some(d) => match next_hop(topo, src, dst) {
-            Err(m) => e.note(Some(src), NoteKind::Failure, m),
-            Ok((iface, _)) => {
-                let src_ip = d.interfaces[iface]
-                    .ip
-                    .expect("next_hop checks the address")
-                    .addr;
-                e.note(
-                    Some(src),
-                    NoteKind::Info,
-                    {
-                        let name = &d.name;
-                        tf!(
-                            "{name} construit une requête d'écho ICMP de {src_ip} vers {dst}.",
-                            "{name} builds an ICMP echo request from {src_ip} to {dst}."
-                        )
-                    },
-                );
-                e.send_ip(
-                    src,
-                    Packet {
-                        src: src_ip,
-                        dst,
-                        ttl: INITIAL_TTL,
-                        icmp: Icmp::EchoRequest { seq },
-                    },
-                );
-            }
-        },
+        _ => e.start_ping(src, dst, ttl),
     }
 
     e.originating = false;
-    let mut states = Vec::new();
-    let mut step = 0;
-    loop {
-        let batch: Vec<Transmission> = e.tx.iter().filter(|t| t.step == step).cloned().collect();
-        if batch.is_empty() {
-            break;
+    e.run_steps()
+}
+
+/// Ask for an address again: the host releases its lease and runs DHCP from the start.
+pub fn dhcp(topo: &Topology, state: &NetState, src: DeviceId) -> Run {
+    let mut state = state.clone();
+    state.prune(topo);
+    state.release(src);
+    state.seq = state.seq.wrapping_add(1);
+    let name = topo.device(src).map_or("?", |d| d.name.as_str());
+    let header = tf!(
+        "Demande d'adresse DHCP par {name}",
+        "DHCP address request by {name}"
+    );
+    let mut e = Engine::new(topo, state, src, header, false);
+    e.start_dhcp(src, None);
+    e.originating = false;
+    e.run_steps()
+}
+
+impl<'a> Engine<'a> {
+    fn new(
+        topo: &'a Topology,
+        state: NetState,
+        source: DeviceId,
+        header: String,
+        tracing: bool,
+    ) -> Self {
+        let seq = state.seq;
+        Engine {
+            topo,
+            state,
+            tx: Vec::new(),
+            notes: Vec::new(),
+            out_step: 0,
+            note_step: 0,
+            pending: BTreeMap::new(),
+            source,
+            seq,
+            reply: None,
+            failure: None,
+            originating: true,
+            tracing,
+            time_exceeded_from: None,
+            dhcp: None,
+            leased: None,
+            header,
         }
-        e.out_step = step + 1;
-        e.note_step = step;
-        for t in &batch {
-            e.receive(t);
-        }
-        states.push(e.state.clone());
-        step += 1;
-        if e.tx.len() > MAX_FRAMES || step >= MAX_STEPS {
-            e.tx.retain(|t| t.step < step);
-            e.note(None, NoteKind::Failure, {
-                let n = e.tx.len();
-                tf!(
-                    "Arrêt après {n} trames : elles tournent en rond. Une boucle entre \
+    }
+
+    /// Plays the frames step by step until none is left, then writes the outcome.
+    fn run_steps(mut self) -> Run {
+        let e = &mut self;
+        let src = e.source;
+        let mut states = Vec::new();
+        let mut step = 0;
+        loop {
+            let batch: Vec<Transmission> =
+                e.tx.iter().filter(|t| t.step == step).cloned().collect();
+            if batch.is_empty() {
+                break;
+            }
+            e.out_step = step + 1;
+            e.note_step = step;
+            for t in &batch {
+                e.receive(t);
+            }
+            states.push(e.state.clone());
+            step += 1;
+            if e.tx.len() > MAX_FRAMES || step >= MAX_STEPS {
+                e.tx.retain(|t| t.step < step);
+                e.note(None, NoteKind::Failure, {
+                    let n = e.tx.len();
+                    tf!(
+                        "Arrêt après {n} trames : elles tournent en rond. Une boucle entre \
                          switchs fait se multiplier les broadcasts à l'infini (tempête de \
                          broadcast), car il n'y a pas de spanning tree ici.",
-                    "Stopped after {n} frames: they keep circulating. A loop between \
+                        "Stopped after {n} frames: they keep circulating. A loop between \
                          switches makes broadcasts multiply forever (a broadcast storm), since \
                          there is no spanning tree here."
+                    )
+                });
+                break;
+            }
+        }
+
+        let unanswered: Vec<(DeviceId, Ipv4Addr)> = e.pending.keys().copied().collect();
+        for (dev, nh) in unanswered {
+            let name = e.name(dev);
+            let text = tf!(
+                "{name} n'a jamais reçu de réponse ARP pour {nh} : personne sur ce réseau ne \
+             possède cette adresse (hôte injoignable).",
+                "{name} never got an ARP reply for {nh}: nobody on that network owns the address \
+             (host unreachable)."
+            );
+            e.note(Some(dev), NoteKind::Failure, text);
+        }
+
+        if let Some(wait) = e.dhcp.take() {
+            let name = e.name(src);
+            let text = if wait.offered {
+                tf!(
+                    "{name} n'a jamais reçu de DHCPACK : son adresse n'a pas été confirmée.",
+                    "{name} never got a DHCPACK: its address was not confirmed."
                 )
-            });
+            } else {
+                tf!(
+                    "Aucun serveur DHCP n'a répondu à {name} : il n'y a pas de serveur DHCP sur son \
+                 réseau, ou sa plage d'adresses est épuisée.",
+                    "No DHCP server answered {name}: there is no DHCP server on its network, or its \
+                 address pool is used up."
+                )
+            };
+            e.note(Some(src), NoteKind::Failure, text);
+        }
+
+        let (success, summary) = if let Some(lease) = e.leased.filter(|_| e.ping_dst().is_none()) {
+            let name = e.name(src);
+            let (ip, server) = (
+                format!("{}/{}", lease.ip.addr, lease.ip.prefix),
+                lease.server,
+            );
+            let gw = lease
+                .gateway
+                .map(|g| g.to_string())
+                .unwrap_or_else(|| tr("aucune", "none").into());
+            (
+                true,
+                tf!(
+                    "{name} a obtenu {ip}, passerelle {gw}, auprès de {server}.",
+                    "{name} got {ip}, gateway {gw}, from {server}."
+                ),
+            )
+        } else {
+            match e.reply {
+                Some(p) => {
+                    let (ttl, n, dst) = (p.ttl, e.tx.len(), p.src);
+                    (
+                        true,
+                        tf!(
+                            "Réponse de {dst} : ttl={ttl} · {n} trames en {step} étapes",
+                            "Reply from {dst}: ttl={ttl} · {n} frames in {step} steps"
+                        ),
+                    )
+                }
+                None => (
+                    false,
+                    e.failure.clone().unwrap_or_else(|| {
+                        tr("Délai d'attente dépassé.", "Request timed out.").into()
+                    }),
+                ),
+            }
+        };
+        let Engine {
+            tx,
+            notes,
+            state,
+            time_exceeded_from,
+            header,
+            ..
+        } = self;
+        Run {
+            source: src,
+            header,
+            transmissions: tx,
+            notes,
+            steps: step,
+            states,
+            final_state: state,
+            success,
+            summary,
+            time_exceeded_from,
+            report: Vec::new(),
+        }
+    }
+}
+
+// ── Traceroute ─────────────────────────────────────────────────────────────
+
+/// Probes stop after this many hops.
+pub const MAX_HOPS: u8 = 16;
+
+/// One line of a traceroute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hop {
+    pub ttl: u8,
+    /// Who answered: the router's interface that received the probe, or the destination.
+    pub addr: Option<Ipv4Addr>,
+    pub device: Option<DeviceId>,
+    pub reached: bool,
+}
+
+/// A traceroute from `src` to `dst`: echo requests with a TTL of 1, 2, 3… Each router that
+/// drops one answers "time exceeded", which names it; the destination answers with an echo
+/// reply. The probes are played one after the other in a single [`Run`], ARP caches carrying
+/// over from one probe to the next. Stops at the destination, at the first hop that does not
+/// answer (`*`, with the reason), or after [`MAX_HOPS`].
+pub fn traceroute(
+    topo: &Topology,
+    state: &NetState,
+    src: DeviceId,
+    dst: Ipv4Addr,
+) -> (Run, Vec<Hop>) {
+    let src_name = topo.device(src).map_or("?", |d| d.name.as_str());
+    let header = tf!(
+        "Traceroute vers {dst} depuis {src_name} ({MAX_HOPS} sauts au plus)",
+        "Traceroute to {dst} from {src_name} ({MAX_HOPS} hops max)"
+    );
+    let mut merged = Run {
+        source: src,
+        header,
+        transmissions: Vec::new(),
+        notes: Vec::new(),
+        steps: 0,
+        states: Vec::new(),
+        final_state: state.clone(),
+        success: false,
+        summary: String::new(),
+        time_exceeded_from: None,
+        report: Vec::new(),
+    };
+    let mut hops = Vec::new();
+    let mut why = None;
+    for ttl in 1..=MAX_HOPS {
+        let run = probe(topo, &merged.final_state, src, dst, ttl, true);
+        let offset = merged.steps;
+        merged.notes.push(Note {
+            step: offset,
+            before_frames: offset == 0,
+            device: Some(src),
+            kind: NoteKind::Info,
+            text: tf!(
+                "Sonde {ttl} : une requête d'écho avec un TTL de {ttl}.",
+                "Probe {ttl}: an echo request with a TTL of {ttl}."
+            ),
+        });
+        merged
+            .transmissions
+            .extend(run.transmissions.iter().cloned().map(|mut t| {
+                t.step += offset;
+                t
+            }));
+        merged.notes.extend(run.notes.iter().cloned().map(|mut n| {
+            n.step += offset;
+            n.before_frames &= offset == 0;
+            n
+        }));
+        merged.states.extend(run.states.iter().cloned());
+        merged.steps += run.steps;
+        merged.final_state = run.final_state.clone();
+
+        let owner = |ip: Ipv4Addr| {
+            topo.devices
+                .iter()
+                .find(|d| run.final_state.owns(d, ip))
+                .map(|d| d.id)
+        };
+        let hop = if run.success {
+            Hop {
+                ttl,
+                addr: Some(dst),
+                device: owner(dst),
+                reached: true,
+            }
+        } else if let Some(from) = run.time_exceeded_from {
+            Hop {
+                ttl,
+                addr: Some(from),
+                device: owner(from),
+                reached: false,
+            }
+        } else {
+            why = Some(run.summary.clone());
+            Hop {
+                ttl,
+                addr: None,
+                device: None,
+                reached: false,
+            }
+        };
+        let line = hop_line(topo, &hop);
+        merged.notes.push(Note {
+            step: merged.steps.saturating_sub(1),
+            before_frames: false,
+            device: hop.device,
+            kind: if hop.addr.is_some() {
+                NoteKind::Success
+            } else {
+                NoteKind::Failure
+            },
+            text: line.clone(),
+        });
+        merged.report.push((
+            line,
+            if hop.addr.is_some() {
+                NoteKind::Info
+            } else {
+                NoteKind::Failure
+            },
+        ));
+        let stop = hop.reached || hop.addr.is_none();
+        hops.push(hop);
+        if stop {
             break;
         }
     }
-
-    let unanswered: Vec<(DeviceId, Ipv4Addr)> = e.pending.keys().copied().collect();
-    for (dev, nh) in unanswered {
-        let name = e.name(dev);
-        let text = tf!(
-            "{name} n'a jamais reçu de réponse ARP pour {nh} : personne sur ce réseau ne \
-             possède cette adresse (hôte injoignable).",
-            "{name} never got an ARP reply for {nh}: nobody on that network owns the address \
-             (host unreachable)."
-        );
-        e.note(Some(dev), NoteKind::Failure, text);
-    }
-
-    let success = e.reply.is_some();
-    let summary = match e.reply {
-        Some(p) => {
-            let (ttl, n) = (p.ttl, e.tx.len());
-            tf!(
-                "Réponse de {dst} : ttl={ttl} · {n} trames en {step} étapes",
-                "Reply from {dst}: ttl={ttl} · {n} frames in {step} steps"
-            )
-        }
-        None => e
-            .failure
-            .clone()
-            .unwrap_or_else(|| tr("Délai d'attente dépassé.", "Request timed out.").into()),
+    let n = hops.len();
+    merged.success = hops.last().is_some_and(|h| h.reached);
+    merged.summary = if merged.success {
+        let frames = merged.transmissions.len();
+        tf!(
+            "{dst} atteint en {n} saut(s) · {frames} trames",
+            "{dst} reached in {n} hop(s) · {frames} frames"
+        )
+    } else if let Some(why) = why {
+        tf!(
+            "Traceroute arrêté au saut {n} (*) : {why}",
+            "Traceroute stopped at hop {n} (*): {why}"
+        )
+    } else {
+        tf!(
+            "{dst} n'est pas atteint après {MAX_HOPS} sauts (boucle de routage ?).",
+            "{dst} not reached after {MAX_HOPS} hops (routing loop?)."
+        )
     };
-    Run {
-        source: src,
-        header,
-        transmissions: e.tx,
-        notes: e.notes,
-        steps: step,
-        states,
-        final_state: e.state,
-        success,
-        summary,
+    (merged, hops)
+}
+
+/// "2  Routeur2 (10.0.12.2)", or "3  *".
+pub fn hop_line(topo: &Topology, hop: &Hop) -> String {
+    let ttl = hop.ttl;
+    match (hop.addr, hop.device.and_then(|d| topo.device(d))) {
+        (Some(addr), Some(dev)) => format!("{ttl:>2}  {} ({addr})", dev.name),
+        (Some(addr), None) => format!("{ttl:>2}  {addr}"),
+        (None, _) => format!("{ttl:>2}  *"),
     }
 }
 
@@ -509,9 +922,38 @@ struct Engine<'a> {
     reply: Option<Packet>,
     failure: Option<String>,
     originating: bool,
+    /// A traceroute probe: "time exceeded" is the expected answer.
+    tracing: bool,
+    /// Router address that sent "time exceeded" back to the source.
+    time_exceeded_from: Option<Ipv4Addr>,
+    /// The source is getting an address by DHCP.
+    dhcp: Option<DhcpWait>,
+    /// The lease the source obtained during this run.
+    leased: Option<Lease>,
+    header: String,
+}
+
+/// A DHCP exchange in progress at the source.
+struct DhcpWait {
+    xid: u32,
+    /// An offer was taken: later offers are ignored.
+    offered: bool,
+    /// The ping to send once the address is granted.
+    then: Option<(Ipv4Addr, u8)>,
 }
 
 impl Engine<'_> {
+    /// Whether this run carries a ping (a pure DHCP request does not).
+    fn ping_dst(&self) -> Option<()> {
+        (self.reply.is_some()
+            || self.failure.is_some()
+            || self
+                .tx
+                .iter()
+                .any(|t| matches!(t.frame.payload, Payload::Ip(_))))
+        .then_some(())
+    }
+
     fn name(&self, id: DeviceId) -> String {
         self.topo
             .device(id)
@@ -519,7 +961,32 @@ impl Engine<'_> {
     }
 
     fn port(&self, ep: Endpoint) -> String {
-        self.topo.iface_name(ep).to_owned()
+        match self.topo.device(ep.device) {
+            Some(d) if !d.kind.is_switch() => d.logical_name(ep.iface),
+            _ => self.topo.iface_name(ep).to_owned(),
+        }
+    }
+
+    /// The physical port of a logical interface, and the VLAN tag its frames carry.
+    fn wire(&self, ep: Endpoint) -> (Endpoint, Option<u16>) {
+        match self.topo.device(ep.device) {
+            Some(d) if !d.kind.is_switch() => match d.logical().get(ep.iface) {
+                Some(l) => (
+                    Endpoint {
+                        device: ep.device,
+                        iface: l.phys,
+                    },
+                    l.vlan,
+                ),
+                None => (ep, None),
+            },
+            _ => (ep, None),
+        }
+    }
+
+    /// The MAC address of a (logical) interface: subinterfaces share their port's.
+    fn mac_of(&self, ep: Endpoint) -> Mac {
+        Mac::of(self.wire(ep).0)
     }
 
     fn note(&mut self, device: Option<DeviceId>, kind: NoteKind, text: String) {
@@ -536,6 +1003,18 @@ impl Engine<'_> {
     }
 
     fn emit(&mut self, from: Endpoint, frame: Frame, why: String) {
+        // Hosts and routers send on a logical interface: tag the frame for a subinterface.
+        // Switches pick the tag of each port themselves.
+        let switch = self
+            .topo
+            .device(from.device)
+            .is_some_and(|d| d.kind.is_switch());
+        let (from, frame) = if switch {
+            (from, frame)
+        } else {
+            let (wire, tag) = self.wire(from);
+            (wire, Frame { vlan: tag, ..frame })
+        };
         match self.topo.link_at(from).and_then(|(_, l)| l.other(from)) {
             Some(to) => self.tx.push(Transmission {
                 step: self.out_step,
@@ -555,6 +1034,330 @@ impl Engine<'_> {
         }
     }
 
+    /// The source builds an echo request (or answers itself).
+    fn start_ping(&mut self, src: DeviceId, dst: Ipv4Addr, ttl: u8) {
+        let topo = self.topo;
+        let seq = self.seq;
+        match topo.device(src) {
+            None => self.note(
+                None,
+                NoteKind::Failure,
+                tr("Appareil source inconnu.", "Unknown source device.").into(),
+            ),
+            Some(d) if d.kind.is_switch() => self.note(
+                Some(src),
+                NoteKind::Failure,
+                tr(
+                    "Un switch n'a pas d'adresse IP. Lancez le ping depuis un PC, un serveur ou un routeur.",
+                    "A switch has no IP address. Ping from a PC, server or router.",
+                )
+                .into(),
+            ),
+            Some(d) if self.state.owns(d, dst) => {
+                let name = &d.name;
+                self.note(
+                    Some(src),
+                    NoteKind::Success,
+                    tf!(
+                        "{name} possède {dst} : il se répond à lui-même, rien ne passe sur le câble.",
+                        "{name} owns {dst}: it answers itself, nothing goes on the wire."
+                    ),
+                );
+                self.reply = Some(Packet {
+                    src: dst,
+                    dst,
+                    ttl: INITIAL_TTL,
+                    icmp: Icmp::EchoReply { seq },
+                });
+            }
+            Some(d) => match next_hop(topo, &self.state, src, dst) {
+                Err(m) => self.note(Some(src), NoteKind::Failure, m),
+                Ok((iface, _)) => {
+                    let src_ip = self
+                        .state
+                        .iface_ip(d, iface)
+                        .expect("next_hop checks the address")
+                        .addr;
+                    let name = &d.name;
+                    self.note(
+                        Some(src),
+                        NoteKind::Info,
+                        tf!(
+                            "{name} construit une requête d'écho ICMP de {src_ip} vers {dst}.",
+                            "{name} builds an ICMP echo request from {src_ip} to {dst}."
+                        ),
+                    );
+                    self.send_ip(
+                        src,
+                        Packet {
+                            src: src_ip,
+                            dst,
+                            ttl,
+                            icmp: Icmp::EchoRequest { seq },
+                        },
+                    );
+                }
+            },
+        }
+    }
+
+    /// The source has no address yet: it broadcasts a DHCPDISCOVER.
+    fn start_dhcp(&mut self, src: DeviceId, then: Option<(Ipv4Addr, u8)>) {
+        let Some(d) = self.topo.device(src) else {
+            return;
+        };
+        let name = d.name.clone();
+        if !(d.kind.is_host() && d.dhcp_client) {
+            return self.note(
+                Some(src),
+                NoteKind::Failure,
+                tf!(
+                    "{name} n'est pas configuré en DHCP.",
+                    "{name} is not set to DHCP."
+                ),
+            );
+        }
+        let ep = Endpoint {
+            device: src,
+            iface: 0,
+        };
+        let mac = self.mac_of(ep);
+        let xid = 0x4e00_0000 | ((src << 16) & 0x00ff_0000) | u32::from(self.seq);
+        self.dhcp = Some(DhcpWait {
+            xid,
+            offered: false,
+            then,
+        });
+        self.note(
+            Some(src),
+            NoteKind::Info,
+            tf!(
+                "{name} est en DHCP et n'a pas encore d'adresse : il doit d'abord en obtenir une.",
+                "{name} is set to DHCP and has no address yet: it must get one first."
+            ),
+        );
+        let why = tf!(
+            "{name} n'a pas d'adresse IP : il diffuse un DHCPDISCOVER (de 0.0.0.0 vers \
+             255.255.255.255) pour trouver un serveur DHCP sur son réseau.",
+            "{name} has no IP address: it broadcasts a DHCPDISCOVER (from 0.0.0.0 to \
+             255.255.255.255) to find a DHCP server on its network."
+        );
+        let frame = Frame {
+            vlan: None,
+            src: mac,
+            dst: Mac::BROADCAST,
+            payload: Payload::Dhcp(Dhcp {
+                op: DhcpOp::Discover,
+                xid,
+                client: mac,
+                ip: None,
+                gateway: None,
+                server: None,
+                lease_minutes: 0,
+            }),
+        };
+        self.emit(ep, frame, why);
+    }
+
+    /// A DHCP server on `iface` picks an address for `client`: the one it already holds,
+    /// else the first in its pool that nobody uses.
+    fn allocate(&mut self, dev: &Device, iface: usize, client: Mac) -> Option<Ipv4Addr> {
+        let pool = dev.interfaces.get(iface)?.dhcp?;
+        let key = (dev.id, iface);
+        if let Some(ip) = self.state.bindings.get(&key).and_then(|t| t.get(&client)) {
+            return Some(*ip);
+        }
+        let taken: HashSet<Ipv4Addr> = self
+            .state
+            .bindings
+            .values()
+            .flat_map(|t| t.values().copied())
+            .chain(self.topo.devices.iter().flat_map(|d| {
+                (0..d.interfaces.len()).filter_map(move |i| {
+                    (!d.dhcp_client || i > 0)
+                        .then(|| d.interfaces[i].ip.map(|c| c.addr))
+                        .flatten()
+                })
+            }))
+            .collect();
+        let ip = pool.addresses().find(|a| !taken.contains(a))?;
+        self.state
+            .bindings
+            .entry(key)
+            .or_default()
+            .insert(client, ip);
+        Some(ip)
+    }
+
+    /// DHCP messages reaching a host or a router.
+    fn receive_dhcp(&mut self, t: &Transmission, msg: Dhcp) {
+        let topo = self.topo;
+        let Some(dev) = topo.device(t.to.device) else {
+            return;
+        };
+        let me = dev.name.clone();
+        let my_mac = self.mac_of(t.to);
+        let (op, client) = (msg.op.name(), msg.client);
+        if msg.op.is_from_client() {
+            // Server side.
+            let served = dev
+                .interfaces
+                .get(t.to.iface)
+                .and_then(|i| i.dhcp.zip(i.ip));
+            let Some((pool, my_ip)) = served else {
+                return self.note(
+                    Some(dev.id),
+                    NoteKind::Info,
+                    tf!(
+                        "{me} ignore le {op} : il n'a pas de serveur DHCP sur ce port.",
+                        "{me} ignores the {op}: it runs no DHCP server on that port."
+                    ),
+                );
+            };
+            if msg.op == DhcpOp::Request && msg.server != Some(my_ip.addr) {
+                return self.note(
+                    Some(dev.id),
+                    NoteKind::Info,
+                    tf!(
+                        "{me} ignore le {op} : le client a choisi un autre serveur.",
+                        "{me} ignores the {op}: the client chose another server."
+                    ),
+                );
+            }
+            let Some(ip) = self.allocate(dev, t.to.iface, client) else {
+                let (first, last) = (pool.start, pool.last());
+                return self.note(
+                    Some(dev.id),
+                    NoteKind::Failure,
+                    tf!(
+                        "{me} reçoit un {op} de {client} mais sa plage {first}–{last} est épuisée : \
+                         il ne peut rien proposer.",
+                        "{me} gets a {op} from {client} but its pool {first}–{last} is used up: it \
+                         has nothing to offer."
+                    ),
+                );
+            };
+            let lease = IpConfig::new(ip, my_ip.prefix);
+            let (answer, why) = if msg.op == DhcpOp::Discover {
+                (
+                    DhcpOp::Offer,
+                    tf!(
+                        "{me} est serveur DHCP sur ce réseau : il propose {ip}/{} à {client} \
+                         (DHCPOFFER), pris dans sa plage.",
+                        "{me} is the DHCP server on this network: it offers {ip}/{} to {client} \
+                         (DHCPOFFER), taken from its pool.",
+                        lease.prefix
+                    ),
+                )
+            } else {
+                (
+                    DhcpOp::Ack,
+                    tf!(
+                        "{me} confirme : {ip} est à {client} pour {} minutes (DHCPACK).",
+                        "{me} confirms: {ip} belongs to {client} for {} minutes (DHCPACK).",
+                        pool.lease_minutes
+                    ),
+                )
+            };
+            let frame = Frame {
+                vlan: None,
+                src: my_mac,
+                dst: client,
+                payload: Payload::Dhcp(Dhcp {
+                    op: answer,
+                    xid: msg.xid,
+                    client,
+                    ip: Some(lease),
+                    gateway: pool.gateway,
+                    server: Some(my_ip.addr),
+                    lease_minutes: pool.lease_minutes,
+                }),
+            };
+            return self.emit(t.to, frame, why);
+        }
+
+        // Client side: only the source is asking, and only for its own transaction.
+        let mine = dev.id == self.source && self.dhcp.as_ref().is_some_and(|w| w.xid == msg.xid);
+        if !mine {
+            return self.note(
+                Some(dev.id),
+                NoteKind::Info,
+                tf!(
+                    "{me} ignore le {op} : il n'a rien demandé.",
+                    "{me} ignores the {op}: it asked for nothing."
+                ),
+            );
+        }
+        let (Some(ip), Some(server)) = (msg.ip, msg.server) else {
+            return;
+        };
+        match msg.op {
+            DhcpOp::Offer => {
+                let wait = self.dhcp.as_mut().expect("checked above");
+                if wait.offered {
+                    return self.note(
+                        Some(dev.id),
+                        NoteKind::Info,
+                        tf!(
+                            "{me} a déjà accepté une offre : il ignore celle de {server}.",
+                            "{me} already took an offer: it ignores the one from {server}."
+                        ),
+                    );
+                }
+                wait.offered = true;
+                let why = tf!(
+                    "{me} accepte l'offre de {server} et diffuse un DHCPREQUEST pour {} : tous les \
+                     serveurs apprennent ainsi lequel il a choisi.",
+                    "{me} takes the offer from {server} and broadcasts a DHCPREQUEST for {}, so every \
+                     server learns which one it chose.",
+                    ip.addr
+                );
+                let frame = Frame {
+                    vlan: None,
+                    src: my_mac,
+                    dst: Mac::BROADCAST,
+                    payload: Payload::Dhcp(Dhcp {
+                        op: DhcpOp::Request,
+                        server: Some(server),
+                        ..msg
+                    }),
+                };
+                self.emit(t.to, frame, why);
+            }
+            DhcpOp::Ack => {
+                let wait = self.dhcp.take().expect("checked above");
+                let lease = Lease {
+                    ip,
+                    gateway: msg.gateway,
+                    server,
+                    minutes: msg.lease_minutes,
+                };
+                self.state.leases.insert(dev.id, lease);
+                self.leased = Some(lease);
+                let gw = msg
+                    .gateway
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| tr("aucune", "none").into());
+                self.note(
+                    Some(dev.id),
+                    NoteKind::Success,
+                    tf!(
+                        "{me} configure {}/{} sur {}, passerelle {gw}.",
+                        "{me} sets {}/{} on {}, gateway {gw}.",
+                        ip.addr,
+                        ip.prefix,
+                        dev.interfaces[0].name
+                    ),
+                );
+                if let Some((dst, ttl)) = wait.then {
+                    let id = dev.id;
+                    self.start_ping(id, dst, ttl);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn learn(&mut self, dev: DeviceId, ip: Ipv4Addr, mac: Mac, iface: usize) {
         self.state
             .arp
@@ -565,7 +1368,7 @@ impl Engine<'_> {
 
     /// Layer 3: route, then use the ARP cache or ask for the next hop's MAC.
     fn send_ip(&mut self, dev: DeviceId, pkt: Packet) {
-        let (iface, nh) = match next_hop(self.topo, dev, pkt.dst) {
+        let (iface, nh) = match next_hop(self.topo, &self.state, dev, pkt.dst) {
             Ok(x) => x,
             Err(m) => return self.note(Some(dev), NoteKind::Failure, m),
         };
@@ -587,7 +1390,8 @@ impl Engine<'_> {
                  {nh} is at {mac}, so it addresses the frame to that MAC."
             );
             let frame = Frame {
-                src: Mac::of(ep),
+                vlan: None,
+                src: self.mac_of(ep),
                 dst: entry.mac,
                 payload: Payload::Ip(pkt),
             };
@@ -603,7 +1407,7 @@ impl Engine<'_> {
         let Some(my_ip) = self
             .topo
             .device(dev)
-            .and_then(|d| d.interfaces[iface].ip)
+            .and_then(|d| self.state.iface_ip(d, iface))
             .map(|c| c.addr)
         else {
             return;
@@ -616,11 +1420,12 @@ impl Engine<'_> {
              ARP request out {port} to learn {nh}'s MAC address; the {label} waits meanwhile."
         );
         let frame = Frame {
-            src: Mac::of(ep),
+            vlan: None,
+            src: self.mac_of(ep),
             dst: Mac::BROADCAST,
             payload: Payload::Arp {
                 op: ArpOp::Request,
-                sender_mac: Mac::of(ep),
+                sender_mac: self.mac_of(ep),
                 sender_ip: my_ip,
                 target_mac: Mac::ZERO,
                 target_ip: nh,
@@ -638,23 +1443,68 @@ impl Engine<'_> {
         let (src, dst) = (frame.src, frame.dst);
 
         if dev.kind.is_switch() {
+            let ingress = dev.interfaces[t.to.iface].vlan.clone();
+            // VLANs are mentioned only once the switch uses them.
+            let vlans_on = dev.interfaces.iter().any(|i| !i.vlan.is_default());
+            let vlan = match (&ingress, frame.vlan) {
+                (VlanMode::Access(v), None) => *v,
+                (VlanMode::Access(_), Some(tag)) => {
+                    return self.note(
+                        Some(dev.id),
+                        NoteKind::Failure,
+                        tf!(
+                            "{me} jette une trame étiquetée VLAN {tag} reçue sur {port} : c'est un \
+                             port d'accès, qui n'attend que des trames sans étiquette.",
+                            "{me} drops a frame tagged VLAN {tag} arriving on {port}: it is an \
+                             access port, which expects untagged frames only."
+                        ),
+                    );
+                }
+                (VlanMode::Trunk { native, .. }, tag) => {
+                    let v = tag.unwrap_or(*native);
+                    if !ingress.carries(v) {
+                        return self.note(
+                            Some(dev.id),
+                            NoteKind::Failure,
+                            tf!(
+                                "{me} jette la trame du VLAN {v} : le trunk {port} ne l'autorise pas.",
+                                "{me} drops the VLAN {v} frame: trunk {port} does not allow it."
+                            ),
+                        );
+                    }
+                    v
+                }
+            };
+            let in_vlan = if vlans_on {
+                tf!(" (VLAN {vlan})", " (VLAN {vlan})")
+            } else {
+                String::new()
+            };
             let table = self.state.mac_tables.entry(dev.id).or_default();
-            let learned = table.insert(frame.src, t.to.iface) != Some(t.to.iface);
+            let learned = table.insert((vlan, frame.src), t.to.iface) != Some(t.to.iface);
             let known = if frame.dst.is_broadcast() {
                 None
             } else {
-                table.get(&frame.dst).copied()
+                table.get(&(vlan, frame.dst)).copied()
             };
             if learned {
                 self.note(
                     Some(dev.id),
                     NoteKind::Info,
                     tf!(
-                        "{me} apprend que {src} est joignable par {port}.",
-                        "{me} learns that {src} is reachable through {port}."
+                        "{me} apprend que {src} est joignable par {port}{in_vlan}.",
+                        "{me} learns that {src} is reachable through {port}{in_vlan}."
                     ),
                 );
             }
+            // The frame as it leaves port `p`: only if the port carries the VLAN, tagged or not.
+            let leaving = |p: usize| {
+                let mode = &dev.interfaces[p].vlan;
+                mode.carries(vlan).then(|| Frame {
+                    vlan: mode.tag(vlan),
+                    ..frame
+                })
+            };
             match known {
                 Some(p) if p == t.to.iface => self.note(
                     Some(dev.id),
@@ -670,12 +1520,19 @@ impl Engine<'_> {
                         iface: p,
                     };
                     let out_port = self.port(out);
-                    let why = tf!(
-                        "{me} sait que {dst} est sur {out_port} : il ne transmet la trame que \
-                         par ce port.",
-                        "{me} knows {dst} is on {out_port}: it forwards the frame out that port only."
-                    );
-                    self.emit(out, frame, why);
+                    if let Some(f) = leaving(p) {
+                        let tagged = match f.vlan {
+                            Some(v) => tf!(", étiquetée VLAN {v}", ", tagged VLAN {v}"),
+                            None => String::new(),
+                        };
+                        let why = tf!(
+                            "{me} sait que {dst} est sur {out_port}{in_vlan} : il ne transmet la \
+                             trame que par ce port{tagged}.",
+                            "{me} knows {dst} is on {out_port}{in_vlan}: it forwards the frame out \
+                             that port only{tagged}."
+                        );
+                        self.emit(out, f, why);
+                    }
                 }
                 None => {
                     let reason = if dst.is_broadcast() {
@@ -686,20 +1543,35 @@ impl Engine<'_> {
                             "{dst} is not in its MAC table yet"
                         )
                     };
-                    let ports: Vec<Endpoint> = (0..dev.interfaces.len())
+                    let ports: Vec<(Endpoint, Frame)> = (0..dev.interfaces.len())
                         .filter(|&p| p != t.to.iface)
-                        .map(|iface| Endpoint {
-                            device: dev.id,
-                            iface,
+                        .filter_map(|iface| {
+                            leaving(iface).map(|f| {
+                                (
+                                    Endpoint {
+                                        device: dev.id,
+                                        iface,
+                                    },
+                                    f,
+                                )
+                            })
                         })
-                        .filter(|ep| self.topo.is_linked(*ep))
+                        .filter(|(ep, _)| self.topo.is_linked(*ep))
                         .collect();
-                    for out in ports {
+                    let scope = if vlans_on {
+                        tf!(
+                            "tous les ports du VLAN {vlan} sauf {port}",
+                            "every port of VLAN {vlan} except {port}"
+                        )
+                    } else {
+                        tf!("tous les ports sauf {port}", "every port except {port}")
+                    };
+                    for (out, f) in ports {
                         let why = tf!(
-                            "{me} inonde la trame sur tous les ports sauf {port}, car {reason}.",
-                            "{me} floods the frame out every port except {port}, because {reason}."
+                            "{me} inonde la trame sur {scope}, car {reason}.",
+                            "{me} floods the frame out {scope}, because {reason}."
                         );
-                        self.emit(out, frame, why);
+                        self.emit(out, f, why);
                     }
                 }
             }
@@ -717,8 +1589,38 @@ impl Engine<'_> {
                 ),
             );
         }
-        let my_ip = dev.interfaces[t.to.iface].ip.map(|c| c.addr);
+        let logical = match frame.vlan {
+            None => t.to.iface,
+            Some(v) => match dev
+                .logical()
+                .iter()
+                .position(|l| l.phys == t.to.iface && l.vlan == Some(v))
+            {
+                Some(l) => l,
+                None => {
+                    return self.note(
+                        Some(dev.id),
+                        NoteKind::Info,
+                        tf!(
+                            "{me} ignore une trame étiquetée VLAN {v} : il n'a pas de \
+                             sous-interface pour ce VLAN sur {port}.",
+                            "{me} ignores a frame tagged VLAN {v}: it has no subinterface for \
+                             that VLAN on {port}."
+                        ),
+                    );
+                }
+            },
+        };
+        let t = &Transmission {
+            to: Endpoint {
+                device: dev.id,
+                iface: logical,
+            },
+            ..t.clone()
+        };
+        let my_ip = self.state.iface_ip(dev, t.to.iface).map(|c| c.addr);
         match frame.payload {
+            Payload::Dhcp(msg) => self.receive_dhcp(t, msg),
             Payload::Arp {
                 op: ArpOp::Request,
                 sender_mac,
@@ -748,6 +1650,7 @@ impl Engine<'_> {
                     ),
                 );
                 let reply = Frame {
+                    vlan: None,
                     src: my_mac,
                     dst: sender_mac,
                     payload: Payload::Arp {
@@ -795,7 +1698,8 @@ impl Engine<'_> {
                         "{me} now knows {sender_ip}'s MAC, so it sends the waiting {label} for {to}."
                     );
                     let frame = Frame {
-                        src: Mac::of(ep),
+                        vlan: None,
+                        src: self.mac_of(ep),
                         dst: sender_mac,
                         payload: Payload::Ip(pkt),
                     };
@@ -804,7 +1708,7 @@ impl Engine<'_> {
             }
             Payload::Ip(pkt) => {
                 let (from, to) = (pkt.src, pkt.dst);
-                if dev.owns_ip(pkt.dst) {
+                if self.state.owns(dev, pkt.dst) {
                     match pkt.icmp {
                         Icmp::EchoRequest { seq } => {
                             self.note(
@@ -847,6 +1751,30 @@ impl Engine<'_> {
                                 "{me} receives an echo reply it was not waiting for."
                             ),
                         ),
+                        Icmp::TimeExceeded { seq } if dev.id == self.source && seq == self.seq => {
+                            self.time_exceeded_from = Some(from);
+                            let kind = if self.tracing {
+                                NoteKind::Info
+                            } else {
+                                NoteKind::Failure
+                            };
+                            self.note(
+                                Some(dev.id),
+                                kind,
+                                tf!(
+                                    "{me} reçoit un « temps dépassé » de {from} : sa requête s'est                                      arrêtée là, le TTL étant épuisé.",
+                                    "{me} receives \"time exceeded\" from {from}: its request                                      stopped there, its TTL used up."
+                                ),
+                            );
+                        }
+                        Icmp::TimeExceeded { .. } => self.note(
+                            Some(dev.id),
+                            NoteKind::Info,
+                            tf!(
+                                "{me} reçoit un « temps dépassé » qu'il n'attendait pas.",
+                                "{me} receives a \"time exceeded\" it was not waiting for."
+                            ),
+                        ),
                     }
                 } else if dev.kind.is_host() {
                     self.note(
@@ -858,14 +1786,43 @@ impl Engine<'_> {
                         ),
                     );
                 } else if pkt.ttl <= 1 {
-                    self.note(
-                        Some(dev.id),
-                        NoteKind::Failure,
-                        tf!(
-                            "TTL expiré sur {me} : le paquet pour {to} est jeté (boucle de routage ?).",
-                            "TTL expired at {me}: the packet for {to} is dropped (routing loop?)."
+                    let ingress = self.state.iface_ip(dev, t.to.iface).map(|c| c.addr);
+                    match (pkt.icmp, ingress) {
+                        // Never answer an error with an error.
+                        (Icmp::EchoRequest { seq } | Icmp::EchoReply { seq }, Some(ingress)) => {
+                            let kind = if self.tracing {
+                                NoteKind::Info
+                            } else {
+                                NoteKind::Failure
+                            };
+                            self.note(
+                                Some(dev.id),
+                                kind,
+                                tf!(
+                                    "TTL expiré sur {me} : le paquet pour {to} est jeté, et {me}                                      renvoie un ICMP « temps dépassé » à {from} depuis {ingress}.",
+                                    "TTL expired at {me}: the packet for {to} is dropped, and {me}                                      sends an ICMP \"time exceeded\" back to {from} from {ingress}."
+                                ),
+                            );
+                            let id = dev.id;
+                            self.send_ip(
+                                id,
+                                Packet {
+                                    src: ingress,
+                                    dst: from,
+                                    ttl: INITIAL_TTL,
+                                    icmp: Icmp::TimeExceeded { seq },
+                                },
+                            );
+                        }
+                        _ => self.note(
+                            Some(dev.id),
+                            NoteKind::Failure,
+                            tf!(
+                                "TTL expiré sur {me} : le paquet pour {to} est jeté (boucle de routage ?).",
+                                "TTL expired at {me}: the packet for {to} is dropped (routing loop?)."
+                            ),
                         ),
-                    );
+                    }
                 } else {
                     let ttl = pkt.ttl - 1;
                     self.note(
@@ -888,7 +1845,12 @@ impl Engine<'_> {
 }
 
 /// Layer-3 decision: which interface to send on and which address to ARP for.
-fn next_hop(topo: &Topology, id: DeviceId, dst: Ipv4Addr) -> Result<(usize, Ipv4Addr), String> {
+fn next_hop(
+    topo: &Topology,
+    state: &NetState,
+    id: DeviceId,
+    dst: Ipv4Addr,
+) -> Result<(usize, Ipv4Addr), String> {
     let dev = topo
         .device(id)
         .ok_or(tr("appareil inconnu", "unknown device"))?;
@@ -903,11 +1865,18 @@ fn next_hop(topo: &Topology, id: DeviceId, dst: Ipv4Addr) -> Result<(usize, Ipv4
     if dev.kind.is_host() {
         let nic = &dev.interfaces[0];
         let nic_name = &nic.name;
-        let cfg = nic.ip.ok_or_else(|| {
-            tf!(
-                "{name} n'a pas d'adresse IP sur {nic_name}.",
-                "{name} has no IP address on {nic_name}."
-            )
+        let cfg = state.iface_ip(dev, 0).ok_or_else(|| {
+            if dev.dhcp_client {
+                tf!(
+                    "{name} est en DHCP mais n'a pas d'adresse : il n'a obtenu aucun bail.",
+                    "{name} is set to DHCP but has no address: it got no lease."
+                )
+            } else {
+                tf!(
+                    "{name} n'a pas d'adresse IP sur {nic_name}.",
+                    "{name} has no IP address on {nic_name}."
+                )
+            }
         })?;
         if !up(0) {
             return Err(tf!(
@@ -918,7 +1887,7 @@ fn next_hop(topo: &Topology, id: DeviceId, dst: Ipv4Addr) -> Result<(usize, Ipv4
         if cfg.contains(dst) {
             return Ok((0, dst));
         }
-        let gw = dev.gateway.ok_or_else(|| {
+        let gw = state.gateway(dev).ok_or_else(|| {
             tf!(
                 "{dst} est hors du sous-réseau de {name} et aucune passerelle par défaut n'est \
                  définie.",
@@ -942,16 +1911,17 @@ fn next_hop(topo: &Topology, id: DeviceId, dst: Ipv4Addr) -> Result<(usize, Ipv4
                 best = Some(cand);
             }
         };
-        for (i, iface) in dev.interfaces.iter().enumerate() {
-            if let Some(cfg) = iface.ip.filter(|c| up(i) && c.contains(dst)) {
+        let logical = dev.logical();
+        for (i, l) in logical.iter().enumerate() {
+            if let Some(cfg) = l.ip.filter(|c| up(l.phys) && c.contains(dst)) {
                 consider((cfg.prefix, true, i, dst));
             }
         }
         for route in dev.routes.iter().filter(|r| r.matches(dst)) {
-            let exit =
-                dev.interfaces.iter().enumerate().find(|(i, iface)| {
-                    up(*i) && iface.ip.is_some_and(|c| c.contains(route.next_hop))
-                });
+            let exit = logical
+                .iter()
+                .enumerate()
+                .find(|(_, l)| up(l.phys) && l.ip.is_some_and(|c| c.contains(route.next_hop)));
             if let Some((i, _)) = exit {
                 consider((route.prefix, false, i, route.next_hop));
             }

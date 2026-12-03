@@ -2,7 +2,7 @@
 
 **Draw a network, set IP addresses, and watch every frame of a ping.**
 
-netlix is a small network simulator in the spirit of Packet Tracer, from [Helix](https://org-helix.github.io/helix-website/), which builds public-good software for the communities that mainstream tech leaves behind: schools, clinics and the people they serve. A teacher or a student can build a topology, configure it and follow ARP, switching and routing frame by frame, with no licence, no account and no connection.
+netlix is a small network simulator in the spirit of Packet Tracer, from [Helix](https://openhelix.dev/), which makes free, native software that respects you, for every use. A teacher or a student can build a topology, configure it and follow ARP, switching and routing frame by frame, with no licence, no account and no connection.
 
 Like every Helix app, netlix is free, open source and offline first. It is a single native app for Windows, Linux and macOS, written in Rust with [egui](https://github.com/emilk/egui).
 
